@@ -1,0 +1,16 @@
+[package]
+name = "aura-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+aura-providers = { path = "../../crates/providers" }
+dotenvy.workspace = true
+futures-util.workspace = true
+livekit.workspace = true
+livekit-api.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

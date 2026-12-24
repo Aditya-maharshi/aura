@@ -1,0 +1,7 @@
+[package]
+name = "aura-providers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true

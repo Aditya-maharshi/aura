@@ -1,0 +1,55 @@
+# AURA
+
+Real-time voice AI room built in **Rust** and **LiveKit**.
+
+> **Status:** Early build — public showcase of daily engineering progress, code quality, and working style.
+> **License:** Proprietary — **All Rights Reserved**. Publicly viewable for portfolio/review only. Not open source. See [LICENSE](./LICENSE).
+
+## What This Repo Shows
+
+AURA is a low-latency voice room where humans can speak naturally and an AI assistant joins to listen and respond when addressed.
+
+This repository focuses on:
+- Clean, async Rust workspace structure (`apps/agent`, `crates/providers`)
+- Explicit error modeling (`thiserror` in libraries, `anyhow` in binaries)
+- Structured logging with secret redaction
+- Cancellation-safe async tasks and timeouts (`tokio`, `tokio-util`)
+- Small, verifiable daily increments with unit tests, `rustfmt`, and `clippy -D warnings`
+
+> Internal architecture specifications, contracts, and design documents are maintained privately and shared only with invited contributors.
+
+## Workspace Layout
+
+```text
+.
+├── .cargo/config.toml      # Windows MSVC static CRT alignment for libwebrtc
+├── apps/
+│   └── agent/              # LiveKit voice worker (async Rust / Tokio)
+├── crates/
+│   └── providers/          # Shared provider error & streaming types
+├── Cargo.toml
+├── Cargo.lock
+└── .env.example            # Required environment variable names (no secrets)
+```
+
+## Build Progress
+
+- [x] **Day 1 — Voice worker foundation:** Cargo workspace, redacted env config, scoped LiveKit JWT minting, room connect with timeout/cancellation, single human audio track subscription (16 kHz mono), unit tests, `fmt`, and `clippy`.
+- [ ] Streaming STT adapter
+- [ ] Streaming LLM + TTS pipeline
+- [ ] Barge-in cancellation & latency instrumentation
+
+## Verification Standards
+
+Before committing any milestone:
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## License
+
+Copyright (c) 2026 Aditya Maharshi. All rights reserved.
+See [LICENSE](./LICENSE) for full terms.
