@@ -2,6 +2,7 @@ use aura_providers::deepgram_tts::{start_tts_stream, DeepgramTtsConfig, DEFAULT_
 use aura_providers::gemini::{start_gemini_stream, GeminiConfig};
 use aura_providers::llm::{ChatMessage, ChatRole};
 use aura_providers::tts::TtsCommand;
+use aura_providers::ProviderError;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use std::borrow::Cow;
@@ -121,34 +122,98 @@ pub struct ReplyParams {
     pub cancel: CancellationToken,
 }
 
+/// Contract C5: retry once only if nothing has been played yet and the error is transient.
+pub fn should_retry_turn(err: &ProviderError, audio_played: bool, attempts: u8) -> bool {
+    if audio_played || attempts >= 2 {
+        return false;
+    }
+    matches!(
+        err,
+        ProviderError::Timeout(_) | ProviderError::Unavailable(_) | ProviderError::RateLimited(_)
+    )
+}
+
+enum AttemptOutcome {
+    Completed,
+    Cancelled,
+    Failed {
+        err: ProviderError,
+        audio_played: bool,
+    },
+}
+
 /// Runs one addressed turn: Gemini SSE -> sentence chunker -> Aura-2 TTS -> LiveKit audio.
+/// Implements contract C5 retry-once when a transient error occurs before any audio plays.
 pub async fn run_reply_turn(params: ReplyParams) {
     let mut timings = TurnTimings::new(params.turn_end);
+    let mut attempts: u8 = 0;
 
-    let mut gemini_cfg = GeminiConfig::new(params.llm_api_key, params.llm_model);
+    loop {
+        attempts += 1;
+        match run_reply_attempt(&params, &mut timings).await {
+            AttemptOutcome::Completed => {
+                timings.log_summary(false);
+                break;
+            }
+            AttemptOutcome::Cancelled => {
+                timings.log_summary(true);
+                break;
+            }
+            AttemptOutcome::Failed { err, audio_played } => {
+                if should_retry_turn(&err, audio_played, attempts) {
+                    warn!(
+                        attempt = attempts,
+                        error = %err,
+                        "provider error before audio played; retrying once"
+                    );
+                    continue;
+                }
+                warn!(
+                    attempt = attempts,
+                    audio_played,
+                    error = %err,
+                    "AI turn failed; returning to listening"
+                );
+                timings.log_summary(params.cancel.is_cancelled());
+                break;
+            }
+        }
+    }
+}
+
+async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> AttemptOutcome {
+    let mut gemini_cfg = GeminiConfig::new(params.llm_api_key.clone(), params.llm_model.clone());
     gemini_cfg.system_instruction = Some(VOICE_SYSTEM_PROMPT.to_string());
     let messages = vec![ChatMessage {
         role: ChatRole::User,
-        text: params.user_text,
+        text: params.user_text.clone(),
     }];
 
     let llm_handle =
         match start_gemini_stream(gemini_cfg, messages, params.cancel.child_token()).await {
             Ok(h) => h,
             Err(err) => {
-                warn!(error = %err, "failed to start Gemini stream");
-                timings.log_summary(params.cancel.is_cancelled());
-                return;
+                if params.cancel.is_cancelled() {
+                    return AttemptOutcome::Cancelled;
+                }
+                return AttemptOutcome::Failed {
+                    err,
+                    audio_played: false,
+                };
             }
         };
 
-    let tts_cfg = DeepgramTtsConfig::new(params.deepgram_api_key, DEFAULT_TTS_SAMPLE_RATE);
+    let tts_cfg = DeepgramTtsConfig::new(params.deepgram_api_key.clone(), DEFAULT_TTS_SAMPLE_RATE);
     let tts_handle = match start_tts_stream(tts_cfg, params.cancel.child_token()).await {
         Ok(h) => h,
         Err(err) => {
-            warn!(error = %err, "failed to start Deepgram Aura-2 TTS stream");
-            timings.log_summary(params.cancel.is_cancelled());
-            return;
+            if params.cancel.is_cancelled() {
+                return AttemptOutcome::Cancelled;
+            }
+            return AttemptOutcome::Failed {
+                err,
+                audio_played: false,
+            };
         }
     };
 
@@ -158,6 +223,7 @@ pub async fn run_reply_turn(params: ReplyParams) {
     let mut chunker = SentenceChunker::new();
     let mut llm_done = false;
     let mut cancelled = false;
+    let mut first_err: Option<ProviderError> = None;
 
     // Pump streamed TTS PCM frames straight into LiveKit concurrently with LLM generation.
     let audio_source = params.audio_source.clone();
@@ -167,11 +233,12 @@ pub async fn run_reply_turn(params: ReplyParams) {
     let turn_end = params.turn_end;
 
     let play_task = tokio::spawn(async move {
+        let mut tts_err: Option<ProviderError> = None;
         loop {
             let item = tokio::select! {
                 _ = audio_cancel.cancelled() => {
                     audio_source.clear_buffer();
-                    return (tts_first_byte_at, audio_published_at, true);
+                    return (tts_first_byte_at, audio_published_at, true, tts_err);
                 }
                 next = tts_audio_rx.recv() => match next {
                     Some(item) => item,
@@ -191,20 +258,22 @@ pub async fn run_reply_turn(params: ReplyParams) {
                         samples_per_channel: chunk.samples.len() as u32 / chunk.channels.max(1),
                     };
                     if let Err(err) = audio_source.capture_frame(&frame).await {
-                        warn!(error = %err, "failed to publish TTS audio frame");
-                        return (tts_first_byte_at, audio_published_at, false);
+                        tts_err = Some(ProviderError::Unavailable(format!(
+                            "failed to publish TTS audio frame: {err}"
+                        )));
+                        return (tts_first_byte_at, audio_published_at, false, tts_err);
                     }
                     if audio_published_at.is_none() {
                         audio_published_at = Some(turn_end.elapsed().as_millis());
                     }
                 }
                 Err(err) => {
-                    warn!(error = %err, "TTS stream error");
+                    tts_err = Some(err);
                     break;
                 }
             }
         }
-        (tts_first_byte_at, audio_published_at, false)
+        (tts_first_byte_at, audio_published_at, false, tts_err)
     });
 
     while !llm_done {
@@ -236,13 +305,13 @@ pub async fn run_reply_turn(params: ReplyParams) {
                 }
             }
             Err(err) => {
-                warn!(error = %err, "Gemini stream error");
+                first_err = Some(err);
                 llm_done = true;
             }
         }
     }
 
-    if !cancelled {
+    if !cancelled && first_err.is_none() {
         if let Some(tail) = chunker.flush() {
             debug!(sentence_len = tail.len(), "sending final sentence to TTS");
             let _ = tts_cmd_tx.send(TtsCommand::Speak(tail)).await;
@@ -252,13 +321,24 @@ pub async fn run_reply_turn(params: ReplyParams) {
 
     drop(tts_cmd_tx);
 
-    if let Ok((tts_ms, pub_ms, play_cancelled)) = play_task.await {
+    let mut audio_played = false;
+    if let Ok((tts_ms, pub_ms, play_cancelled, tts_err)) = play_task.await {
         timings.tts_first_byte_ms = tts_ms;
         timings.audio_published_ms = pub_ms;
+        audio_played = pub_ms.is_some();
         cancelled = cancelled || play_cancelled;
+        if first_err.is_none() {
+            first_err = tts_err;
+        }
     }
 
-    timings.log_summary(cancelled);
+    if cancelled {
+        AttemptOutcome::Cancelled
+    } else if let Some(err) = first_err {
+        AttemptOutcome::Failed { err, audio_played }
+    } else {
+        AttemptOutcome::Completed
+    }
 }
 
 #[cfg(test)]
@@ -298,5 +378,53 @@ mod tests {
         );
         assert_eq!(chunker.flush(), Some("Second".to_string()));
         assert_eq!(chunker.flush(), None);
+    }
+
+    #[test]
+    fn retries_once_on_transient_error_before_audio_played() {
+        use super::{should_retry_turn, ProviderError};
+
+        assert!(should_retry_turn(
+            &ProviderError::Timeout("5s".into()),
+            false,
+            1
+        ));
+        assert!(should_retry_turn(
+            &ProviderError::Unavailable("ws dropped".into()),
+            false,
+            1
+        ));
+        assert!(should_retry_turn(
+            &ProviderError::RateLimited("429".into()),
+            false,
+            1
+        ));
+    }
+
+    #[test]
+    fn does_not_retry_after_audio_played_or_second_attempt() {
+        use super::{should_retry_turn, ProviderError};
+
+        assert!(!should_retry_turn(
+            &ProviderError::Timeout("5s".into()),
+            true,
+            1
+        ));
+        assert!(!should_retry_turn(
+            &ProviderError::Unavailable("ws dropped".into()),
+            false,
+            2
+        ));
+    }
+
+    #[test]
+    fn does_not_retry_invalid_response() {
+        use super::{should_retry_turn, ProviderError};
+
+        assert!(!should_retry_turn(
+            &ProviderError::InvalidResponse("bad json".into()),
+            false,
+            1
+        ));
     }
 }

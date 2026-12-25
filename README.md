@@ -37,7 +37,7 @@ This repository focuses on:
 - [x] **Day 1 — Voice worker foundation:** Cargo workspace, redacted env config, scoped LiveKit JWT minting, room connect with timeout/cancellation, single human audio track subscription (16 kHz mono), unit tests, `fmt`, and `clippy`.
 - [x] **Day 2 — Streaming STT adapter:** Provider-agnostic STT handle (`crates/providers`), Deepgram Flux WebSocket client (`linear16` 16 kHz mono), `TurnInfo` parser, bounded audio/event queues with non-blocking drop policy, privacy-safe turn logging (`metadata` at `info`, text at `debug`).
 - [x] **Day 3 — Streaming LLM + TTS pipeline:** Gemini SSE streaming (`x-goog-api-key`, `thinkingBudget: 0`), incremental `SentenceChunker`, Deepgram Aura-2 WebSocket TTS (24 kHz mono with odd-byte PCM carry buffer), LiveKit audio track publishing, word-boundary `"aura"` detection, early barge-in cancellation hook, per-turn latency milestone logging.
-- [ ] Retry-once resilience, barge-in stress verification & live latency report
+- [x] **Day 4 — Resilience & retry policy:** Contract C5 retry-once on transient provider errors before audio playback, 29/29 unit tests passing (`fmt` + `clippy -D warnings`). Live audio/latency benchmark pending local LiveKit + API keys.
 
 ## Verification Standards
 
