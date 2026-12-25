@@ -1,10 +1,13 @@
 use crate::config::Config;
 use anyhow::Context;
+use aura_providers::deepgram_flux::{start_flux_stream, DeepgramFluxConfig};
+use aura_providers::stt::{AudioChunk, SttEvent, SttStreamHandle};
 use futures_util::StreamExt;
 use livekit::prelude::*;
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit_api::access_token::{AccessToken, VideoGrants};
 use std::time::Duration;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -143,6 +146,7 @@ pub async fn run_room_spike(config: &Config, shutdown: CancellationToken) -> any
                     participant_id.clone(),
                     track_sid.clone(),
                     stream,
+                    config.deepgram_api_key.clone(),
                     track_cancel.clone(),
                 );
 
@@ -152,13 +156,10 @@ pub async fn run_room_spike(config: &Config, shutdown: CancellationToken) -> any
                     cancel: track_cancel,
                 });
             }
-            RoomEvent::TrackUnsubscribed {
-                track, participant, ..
-            } => {
+            RoomEvent::TrackUnsubscribed { track, .. } => {
                 let track_sid = track.sid().to_string();
-                let participant_id = participant.identity().to_string();
                 if let Some(current) = &active_track {
-                    if current.track_sid == track_sid || current.participant_id == participant_id {
+                    if current.track_sid == track_sid {
                         info!(
                             participant_id = %current.participant_id,
                             track_sid = %current.track_sid,
@@ -206,10 +207,39 @@ fn spawn_audio_reader(
     participant_id: String,
     track_sid: String,
     mut stream: NativeAudioStream,
+    deepgram_api_key: Option<String>,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
+        let mut stt_audio_tx = match deepgram_api_key {
+            Some(api_key) => {
+                let flux_cfg = DeepgramFluxConfig::new(api_key, INPUT_SAMPLE_RATE);
+                match start_flux_stream(flux_cfg, cancel.child_token()).await {
+                    Ok(SttStreamHandle { audio_tx, event_rx }) => {
+                        spawn_stt_logger(participant_id.clone(), event_rx, cancel.child_token());
+                        Some(audio_tx)
+                    }
+                    Err(err) => {
+                        warn!(
+                            participant_id = %participant_id,
+                            error = %err,
+                            "failed to start Deepgram Flux STT stream; continuing audio read only"
+                        );
+                        None
+                    }
+                }
+            }
+            None => {
+                warn!(
+                    participant_id = %participant_id,
+                    "DEEPGRAM_API_KEY is unset; skipping STT streaming"
+                );
+                None
+            }
+        };
+
         let mut frames_received: u64 = 0;
+        let mut frames_dropped: u64 = 0;
 
         loop {
             let next_frame = tokio::select! {
@@ -218,6 +248,7 @@ fn spawn_audio_reader(
                         participant_id = %participant_id,
                         track_sid = %track_sid,
                         frames_received,
+                        frames_dropped,
                         "stopping audio reader"
                     );
                     break;
@@ -230,6 +261,7 @@ fn spawn_audio_reader(
                     participant_id = %participant_id,
                     track_sid = %track_sid,
                     frames_received,
+                    frames_dropped,
                     "audio stream ended"
                 );
                 break;
@@ -247,16 +279,102 @@ fn spawn_audio_reader(
                 );
             }
 
+            if let Some(tx) = &stt_audio_tx {
+                let chunk = AudioChunk {
+                    samples: frame.data.to_vec(),
+                    sample_rate: frame.sample_rate,
+                    channels: frame.num_channels,
+                };
+                // Drop newest frame when the bounded queue is full so real-time latency
+                // does not build up if STT stalls.
+                match tx.try_send(chunk) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        frames_dropped += 1;
+                        if frames_dropped == 1 || frames_dropped.is_multiple_of(50) {
+                            warn!(
+                                participant_id = %participant_id,
+                                frames_dropped,
+                                "STT audio queue full; dropping frame"
+                            );
+                        }
+                    }
+                    Err(TrySendError::Closed(_)) => {
+                        warn!(
+                            participant_id = %participant_id,
+                            "STT audio channel closed; stopping forwarding"
+                        );
+                        stt_audio_tx = None;
+                    }
+                }
+            }
+
             frames_received += 1;
             if frames_received.is_multiple_of(100) {
                 debug!(
                     participant_id = %participant_id,
                     track_sid = %track_sid,
                     frames_received,
+                    frames_dropped,
                     sample_rate = frame.sample_rate,
                     num_channels = frame.num_channels,
                     "receiving audio frames"
                 );
+            }
+        }
+    });
+}
+
+fn spawn_stt_logger(
+    participant_id: String,
+    mut event_rx: tokio::sync::mpsc::Receiver<Result<SttEvent, aura_providers::ProviderError>>,
+    cancel: CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            let item = tokio::select! {
+                _ = cancel.cancelled() => break,
+                next = event_rx.recv() => match next {
+                    Some(item) => item,
+                    None => break,
+                }
+            };
+
+            match item {
+                Ok(SttEvent::SpeechStarted) => {
+                    info!(participant_id = %participant_id, event = "speech_started", "STT event");
+                }
+                Ok(SttEvent::Partial { text }) => {
+                    // Never log transcript text at info level.
+                    debug!(
+                        participant_id = %participant_id,
+                        event = "partial",
+                        text_len = text.len(),
+                        text = %text,
+                        "STT partial"
+                    );
+                }
+                Ok(SttEvent::TurnEnded { text }) => {
+                    info!(
+                        participant_id = %participant_id,
+                        event = "turn_ended",
+                        text_len = text.len(),
+                        "STT turn ended"
+                    );
+                    debug!(
+                        participant_id = %participant_id,
+                        event = "turn_ended",
+                        text = %text,
+                        "STT turn transcript"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        participant_id = %participant_id,
+                        error = %err,
+                        "STT provider error"
+                    );
+                }
             }
         }
     });

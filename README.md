@@ -35,7 +35,7 @@ This repository focuses on:
 ## Build Progress
 
 - [x] **Day 1 — Voice worker foundation:** Cargo workspace, redacted env config, scoped LiveKit JWT minting, room connect with timeout/cancellation, single human audio track subscription (16 kHz mono), unit tests, `fmt`, and `clippy`.
-- [ ] Streaming STT adapter
+- [x] **Day 2 — Streaming STT adapter:** Provider-agnostic STT handle (`crates/providers`), Deepgram Flux WebSocket client (`linear16` 16 kHz mono), `TurnInfo` parser, bounded audio/event queues with non-blocking drop policy, privacy-safe turn logging (`metadata` at `info`, text at `debug`).
 - [ ] Streaming LLM + TTS pipeline
 - [ ] Barge-in cancellation & latency instrumentation
 

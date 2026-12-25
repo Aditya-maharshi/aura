@@ -7,15 +7,22 @@ pub struct Config {
     pub livekit_url: String,
     pub livekit_api_key: String,
     pub livekit_api_secret: String,
+    pub deepgram_api_key: Option<String>,
     pub spike_room: String,
 }
 
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let dg_state = if self.deepgram_api_key.is_some() {
+            "[REDACTED]"
+        } else {
+            "<unset>"
+        };
         f.debug_struct("Config")
             .field("livekit_url", &self.livekit_url)
             .field("livekit_api_key", &"[REDACTED]")
             .field("livekit_api_secret", &"[REDACTED]")
+            .field("deepgram_api_key", &dg_state)
             .field("spike_room", &self.spike_room)
             .finish()
     }
@@ -34,6 +41,9 @@ impl Config {
         let livekit_url = required_var(&lookup, "LIVEKIT_URL")?;
         let livekit_api_key = required_var(&lookup, "LIVEKIT_API_KEY")?;
         let livekit_api_secret = required_var(&lookup, "LIVEKIT_API_SECRET")?;
+        let deepgram_api_key = lookup("DEEPGRAM_API_KEY")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let spike_room = lookup("SPIKE_ROOM")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
@@ -43,6 +53,7 @@ impl Config {
             livekit_url,
             livekit_api_key,
             livekit_api_secret,
+            deepgram_api_key,
             spike_room,
         })
     }
@@ -125,12 +136,27 @@ mod tests {
             ("LIVEKIT_URL", "ws://localhost:7880"),
             ("LIVEKIT_API_KEY", "super-secret-key"),
             ("LIVEKIT_API_SECRET", "super-secret-value"),
+            ("DEEPGRAM_API_KEY", "super-secret-dg"),
         ]))
         .expect("valid config should load");
 
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("super-secret-key"));
         assert!(!rendered.contains("super-secret-value"));
+        assert!(!rendered.contains("super-secret-dg"));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn optional_deepgram_key_treats_blank_as_none() {
+        let cfg = Config::from_lookup(map_lookup(&[
+            ("LIVEKIT_URL", "ws://localhost:7880"),
+            ("LIVEKIT_API_KEY", "testkey"),
+            ("LIVEKIT_API_SECRET", "testsecret"),
+            ("DEEPGRAM_API_KEY", "   "),
+        ]))
+        .expect("blank DEEPGRAM_API_KEY should be accepted as None");
+
+        assert_eq!(cfg.deepgram_api_key, None);
     }
 }
