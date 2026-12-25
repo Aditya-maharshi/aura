@@ -1,12 +1,17 @@
 use crate::config::Config;
+use crate::pipeline::{is_addressed, run_reply_turn, ReplyParams};
 use anyhow::Context;
 use aura_providers::deepgram_flux::{start_flux_stream, DeepgramFluxConfig};
+use aura_providers::deepgram_tts::DEFAULT_TTS_SAMPLE_RATE;
 use aura_providers::stt::{AudioChunk, SttEvent, SttStreamHandle};
 use futures_util::StreamExt;
+use livekit::options::TrackPublishOptions;
 use livekit::prelude::*;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit_api::access_token::{AccessToken, VideoGrants};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -14,6 +19,7 @@ use tracing::{debug, info, warn};
 pub const AGENT_IDENTITY: &str = "aura";
 pub const INPUT_SAMPLE_RATE: u32 = 16_000;
 pub const INPUT_CHANNELS: u32 = 1;
+const OUTPUT_QUEUE_SIZE_MS: u32 = 100;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN_TTL: Duration = Duration::from_secs(3600);
 
@@ -84,8 +90,31 @@ pub async fn run_room_spike(config: &Config, shutdown: CancellationToken) -> any
         identity = AGENT_IDENTITY,
         input_sample_rate = INPUT_SAMPLE_RATE,
         input_channels = INPUT_CHANNELS,
+        output_sample_rate = DEFAULT_TTS_SAMPLE_RATE,
+        output_channels = 1,
         "connected to LiveKit room"
     );
+
+    let output_source = NativeAudioSource::new(
+        AudioSourceOptions::default(),
+        DEFAULT_TTS_SAMPLE_RATE,
+        1,
+        OUTPUT_QUEUE_SIZE_MS,
+    );
+    let local_track = LocalAudioTrack::create_audio_track(
+        "aura-voice",
+        RtcAudioSource::Native(output_source.clone()),
+    );
+    room.local_participant()
+        .publish_track(
+            LocalTrack::Audio(local_track),
+            TrackPublishOptions {
+                source: TrackSource::Microphone,
+                ..Default::default()
+            },
+        )
+        .await
+        .context("failed to publish AURA audio track")?;
 
     let mut active_track: Option<ActiveTrack> = None;
 
@@ -147,6 +176,9 @@ pub async fn run_room_spike(config: &Config, shutdown: CancellationToken) -> any
                     track_sid.clone(),
                     stream,
                     config.deepgram_api_key.clone(),
+                    config.llm_api_key.clone(),
+                    config.llm_model.clone(),
+                    output_source.clone(),
                     track_cancel.clone(),
                 );
 
@@ -203,20 +235,32 @@ pub async fn run_room_spike(config: &Config, shutdown: CancellationToken) -> any
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_audio_reader(
     participant_id: String,
     track_sid: String,
     mut stream: NativeAudioStream,
     deepgram_api_key: Option<String>,
+    llm_api_key: Option<String>,
+    llm_model: String,
+    output_source: NativeAudioSource,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
-        let mut stt_audio_tx = match deepgram_api_key {
+        let mut stt_audio_tx = match deepgram_api_key.clone() {
             Some(api_key) => {
                 let flux_cfg = DeepgramFluxConfig::new(api_key, INPUT_SAMPLE_RATE);
                 match start_flux_stream(flux_cfg, cancel.child_token()).await {
                     Ok(SttStreamHandle { audio_tx, event_rx }) => {
-                        spawn_stt_logger(participant_id.clone(), event_rx, cancel.child_token());
+                        spawn_stt_handler(
+                            participant_id.clone(),
+                            event_rx,
+                            deepgram_api_key,
+                            llm_api_key,
+                            llm_model,
+                            output_source,
+                            cancel.child_token(),
+                        );
                         Some(audio_tx)
                     }
                     Err(err) => {
@@ -325,24 +369,45 @@ fn spawn_audio_reader(
     });
 }
 
-fn spawn_stt_logger(
+fn spawn_stt_handler(
     participant_id: String,
     mut event_rx: tokio::sync::mpsc::Receiver<Result<SttEvent, aura_providers::ProviderError>>,
+    deepgram_api_key: Option<String>,
+    llm_api_key: Option<String>,
+    llm_model: String,
+    output_source: NativeAudioSource,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
+        let mut active_reply: Option<CancellationToken> = None;
+
         loop {
             let item = tokio::select! {
-                _ = cancel.cancelled() => break,
+                _ = cancel.cancelled() => {
+                    if let Some(reply_cancel) = active_reply.take() {
+                        reply_cancel.cancel();
+                    }
+                    break;
+                }
                 next = event_rx.recv() => match next {
                     Some(item) => item,
-                    None => break,
+                    None => {
+                        if let Some(reply_cancel) = active_reply.take() {
+                            reply_cancel.cancel();
+                        }
+                        break;
+                    }
                 }
             };
 
             match item {
                 Ok(SttEvent::SpeechStarted) => {
                     info!(participant_id = %participant_id, event = "speech_started", "STT event");
+                    if let Some(reply_cancel) = active_reply.take() {
+                        info!(participant_id = %participant_id, "barge-in detected; cancelling active reply");
+                        reply_cancel.cancel();
+                        output_source.clear_buffer();
+                    }
                 }
                 Ok(SttEvent::Partial { text }) => {
                     // Never log transcript text at info level.
@@ -355,10 +420,12 @@ fn spawn_stt_logger(
                     );
                 }
                 Ok(SttEvent::TurnEnded { text }) => {
+                    let addressed = is_addressed(&text);
                     info!(
                         participant_id = %participant_id,
                         event = "turn_ended",
                         text_len = text.len(),
+                        addressed,
                         "STT turn ended"
                     );
                     debug!(
@@ -367,6 +434,33 @@ fn spawn_stt_logger(
                         text = %text,
                         "STT turn transcript"
                     );
+
+                    if !addressed {
+                        continue;
+                    }
+
+                    if let Some(prev) = active_reply.take() {
+                        prev.cancel();
+                        output_source.clear_buffer();
+                    }
+
+                    let (Some(dg_key), Some(gemini_key)) = (&deepgram_api_key, &llm_api_key) else {
+                        warn!("DEEPGRAM_API_KEY or LLM_API_KEY unset; skipping AI reply");
+                        continue;
+                    };
+
+                    let reply_cancel = cancel.child_token();
+                    active_reply = Some(reply_cancel.clone());
+                    let params = ReplyParams {
+                        user_text: text,
+                        turn_end: Instant::now(),
+                        llm_api_key: gemini_key.clone(),
+                        llm_model: llm_model.clone(),
+                        deepgram_api_key: dg_key.clone(),
+                        audio_source: output_source.clone(),
+                        cancel: reply_cancel,
+                    };
+                    tokio::spawn(run_reply_turn(params));
                 }
                 Err(err) => {
                     warn!(

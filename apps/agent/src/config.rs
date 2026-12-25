@@ -2,12 +2,15 @@ use anyhow::{bail, Context};
 use std::fmt;
 
 const DEFAULT_SPIKE_ROOM: &str = "spike";
+const DEFAULT_LLM_MODEL: &str = "gemini-2.5-flash";
 
 pub struct Config {
     pub livekit_url: String,
     pub livekit_api_key: String,
     pub livekit_api_secret: String,
     pub deepgram_api_key: Option<String>,
+    pub llm_api_key: Option<String>,
+    pub llm_model: String,
     pub spike_room: String,
 }
 
@@ -18,11 +21,18 @@ impl fmt::Debug for Config {
         } else {
             "<unset>"
         };
+        let llm_state = if self.llm_api_key.is_some() {
+            "[REDACTED]"
+        } else {
+            "<unset>"
+        };
         f.debug_struct("Config")
             .field("livekit_url", &self.livekit_url)
             .field("livekit_api_key", &"[REDACTED]")
             .field("livekit_api_secret", &"[REDACTED]")
             .field("deepgram_api_key", &dg_state)
+            .field("llm_api_key", &llm_state)
+            .field("llm_model", &self.llm_model)
             .field("spike_room", &self.spike_room)
             .finish()
     }
@@ -44,6 +54,13 @@ impl Config {
         let deepgram_api_key = lookup("DEEPGRAM_API_KEY")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
+        let llm_api_key = lookup("LLM_API_KEY")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let llm_model = lookup("LLM_MODEL")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string());
         let spike_room = lookup("SPIKE_ROOM")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
@@ -54,6 +71,8 @@ impl Config {
             livekit_api_key,
             livekit_api_secret,
             deepgram_api_key,
+            llm_api_key,
+            llm_model,
             spike_room,
         })
     }
@@ -137,6 +156,7 @@ mod tests {
             ("LIVEKIT_API_KEY", "super-secret-key"),
             ("LIVEKIT_API_SECRET", "super-secret-value"),
             ("DEEPGRAM_API_KEY", "super-secret-dg"),
+            ("LLM_API_KEY", "super-secret-llm"),
         ]))
         .expect("valid config should load");
 
@@ -144,7 +164,9 @@ mod tests {
         assert!(!rendered.contains("super-secret-key"));
         assert!(!rendered.contains("super-secret-value"));
         assert!(!rendered.contains("super-secret-dg"));
+        assert!(!rendered.contains("super-secret-llm"));
         assert!(rendered.contains("[REDACTED]"));
+        assert_eq!(cfg.llm_model, "gemini-2.5-flash");
     }
 
     #[test]

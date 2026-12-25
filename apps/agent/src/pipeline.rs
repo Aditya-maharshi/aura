@@ -1,0 +1,302 @@
+use aura_providers::deepgram_tts::{start_tts_stream, DeepgramTtsConfig, DEFAULT_TTS_SAMPLE_RATE};
+use aura_providers::gemini::{start_gemini_stream, GeminiConfig};
+use aura_providers::llm::{ChatMessage, ChatRole};
+use aura_providers::tts::TtsCommand;
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use std::borrow::Cow;
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+const VOICE_SYSTEM_PROMPT: &str =
+    "You are AURA, a helpful voice assistant in a live room. Reply in 1 to 2 short, natural spoken sentences with no markdown or bullet points.";
+
+/// Returns `true` if `text` contains the standalone word `aura` (case-insensitive).
+pub fn is_addressed(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("aura"))
+}
+
+/// Incrementally buffers streamed LLM text deltas and yields speakable sentences.
+#[derive(Debug, Default)]
+pub struct SentenceChunker {
+    buf: String,
+}
+
+impl SentenceChunker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a streamed text delta and returns any completed sentences.
+    pub fn push(&mut self, delta: &str) -> Vec<String> {
+        self.buf.push_str(delta);
+        let mut ready = Vec::new();
+
+        while let Some(split_at) = find_sentence_end(&self.buf) {
+            let sentence = self.buf[..split_at].trim().to_string();
+            self.buf.drain(..split_at);
+            if !sentence.is_empty() {
+                ready.push(sentence);
+            }
+        }
+
+        ready
+    }
+
+    /// Emits any remaining buffered text when the LLM stream finishes.
+    pub fn flush(&mut self) -> Option<String> {
+        let rest = self.buf.trim().to_string();
+        self.buf.clear();
+        if rest.is_empty() {
+            None
+        } else {
+            Some(rest)
+        }
+    }
+}
+
+fn find_sentence_end(s: &str) -> Option<usize> {
+    let mut chars = s.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\n' {
+            return Some(idx + ch.len_utf8());
+        }
+        if matches!(ch, '.' | '!' | '?') {
+            if let Some(&(_, next)) = chars.peek() {
+                if next.is_whitespace() {
+                    return Some(idx + ch.len_utf8());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Tracks per-turn latency milestones required by voice observability rules.
+#[derive(Debug)]
+struct TurnTimings {
+    turn_end: Instant,
+    llm_first_token_ms: Option<u128>,
+    tts_first_byte_ms: Option<u128>,
+    audio_published_ms: Option<u128>,
+}
+
+impl TurnTimings {
+    fn new(turn_end: Instant) -> Self {
+        Self {
+            turn_end,
+            llm_first_token_ms: None,
+            tts_first_byte_ms: None,
+            audio_published_ms: None,
+        }
+    }
+
+    fn mark_llm_first_token(&mut self) {
+        if self.llm_first_token_ms.is_none() {
+            self.llm_first_token_ms = Some(self.turn_end.elapsed().as_millis());
+        }
+    }
+
+    fn log_summary(&self, cancelled: bool) {
+        info!(
+            turn_end_ms = 0,
+            llm_first_token_ms = ?self.llm_first_token_ms,
+            tts_first_byte_ms = ?self.tts_first_byte_ms,
+            audio_published_ms = ?self.audio_published_ms,
+            cancelled,
+            "AI turn latency"
+        );
+    }
+}
+
+pub struct ReplyParams {
+    pub user_text: String,
+    pub turn_end: Instant,
+    pub llm_api_key: String,
+    pub llm_model: String,
+    pub deepgram_api_key: String,
+    pub audio_source: NativeAudioSource,
+    pub cancel: CancellationToken,
+}
+
+/// Runs one addressed turn: Gemini SSE -> sentence chunker -> Aura-2 TTS -> LiveKit audio.
+pub async fn run_reply_turn(params: ReplyParams) {
+    let mut timings = TurnTimings::new(params.turn_end);
+
+    let mut gemini_cfg = GeminiConfig::new(params.llm_api_key, params.llm_model);
+    gemini_cfg.system_instruction = Some(VOICE_SYSTEM_PROMPT.to_string());
+    let messages = vec![ChatMessage {
+        role: ChatRole::User,
+        text: params.user_text,
+    }];
+
+    let llm_handle =
+        match start_gemini_stream(gemini_cfg, messages, params.cancel.child_token()).await {
+            Ok(h) => h,
+            Err(err) => {
+                warn!(error = %err, "failed to start Gemini stream");
+                timings.log_summary(params.cancel.is_cancelled());
+                return;
+            }
+        };
+
+    let tts_cfg = DeepgramTtsConfig::new(params.deepgram_api_key, DEFAULT_TTS_SAMPLE_RATE);
+    let tts_handle = match start_tts_stream(tts_cfg, params.cancel.child_token()).await {
+        Ok(h) => h,
+        Err(err) => {
+            warn!(error = %err, "failed to start Deepgram Aura-2 TTS stream");
+            timings.log_summary(params.cancel.is_cancelled());
+            return;
+        }
+    };
+
+    let mut llm_rx = llm_handle.chunk_rx;
+    let tts_cmd_tx = tts_handle.cmd_tx;
+    let mut tts_audio_rx = tts_handle.audio_rx;
+    let mut chunker = SentenceChunker::new();
+    let mut llm_done = false;
+    let mut cancelled = false;
+
+    // Pump streamed TTS PCM frames straight into LiveKit concurrently with LLM generation.
+    let audio_source = params.audio_source.clone();
+    let audio_cancel = params.cancel.child_token();
+    let mut tts_first_byte_at: Option<u128> = None;
+    let mut audio_published_at: Option<u128> = None;
+    let turn_end = params.turn_end;
+
+    let play_task = tokio::spawn(async move {
+        loop {
+            let item = tokio::select! {
+                _ = audio_cancel.cancelled() => {
+                    audio_source.clear_buffer();
+                    return (tts_first_byte_at, audio_published_at, true);
+                }
+                next = tts_audio_rx.recv() => match next {
+                    Some(item) => item,
+                    None => break,
+                }
+            };
+
+            match item {
+                Ok(chunk) => {
+                    if tts_first_byte_at.is_none() {
+                        tts_first_byte_at = Some(turn_end.elapsed().as_millis());
+                    }
+                    let frame = AudioFrame {
+                        data: Cow::Borrowed(&chunk.samples),
+                        sample_rate: chunk.sample_rate,
+                        num_channels: chunk.channels,
+                        samples_per_channel: chunk.samples.len() as u32 / chunk.channels.max(1),
+                    };
+                    if let Err(err) = audio_source.capture_frame(&frame).await {
+                        warn!(error = %err, "failed to publish TTS audio frame");
+                        return (tts_first_byte_at, audio_published_at, false);
+                    }
+                    if audio_published_at.is_none() {
+                        audio_published_at = Some(turn_end.elapsed().as_millis());
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "TTS stream error");
+                    break;
+                }
+            }
+        }
+        (tts_first_byte_at, audio_published_at, false)
+    });
+
+    while !llm_done {
+        let item = tokio::select! {
+            _ = params.cancel.cancelled() => {
+                cancelled = true;
+                let _ = tts_cmd_tx.try_send(TtsCommand::Clear);
+                params.audio_source.clear_buffer();
+                break;
+            }
+            next = llm_rx.recv() => match next {
+                Some(item) => item,
+                None => {
+                    llm_done = true;
+                    continue;
+                }
+            }
+        };
+
+        match item {
+            Ok(delta) => {
+                timings.mark_llm_first_token();
+                for sentence in chunker.push(&delta) {
+                    debug!(sentence_len = sentence.len(), "sending sentence to TTS");
+                    if tts_cmd_tx.send(TtsCommand::Speak(sentence)).await.is_err() {
+                        llm_done = true;
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "Gemini stream error");
+                llm_done = true;
+            }
+        }
+    }
+
+    if !cancelled {
+        if let Some(tail) = chunker.flush() {
+            debug!(sentence_len = tail.len(), "sending final sentence to TTS");
+            let _ = tts_cmd_tx.send(TtsCommand::Speak(tail)).await;
+        }
+        let _ = tts_cmd_tx.send(TtsCommand::Flush).await;
+    }
+
+    drop(tts_cmd_tx);
+
+    if let Ok((tts_ms, pub_ms, play_cancelled)) = play_task.await {
+        timings.tts_first_byte_ms = tts_ms;
+        timings.audio_published_ms = pub_ms;
+        cancelled = cancelled || play_cancelled;
+    }
+
+    timings.log_summary(cancelled);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_addressed, SentenceChunker};
+
+    #[test]
+    fn detects_aura_on_word_boundaries() {
+        assert!(is_addressed("Aura, what time is it?"));
+        assert!(is_addressed("hey aura!"));
+        assert!(is_addressed("AURA"));
+        assert!(!is_addressed("I saw the aurora borealis."));
+        assert!(!is_addressed("We went to a restaurant."));
+        assert!(!is_addressed("hello everyone"));
+    }
+
+    #[test]
+    fn chunks_streamed_text_into_sentences() {
+        let mut chunker = SentenceChunker::new();
+        assert!(chunker.push("Hello ").is_empty());
+        assert!(chunker.push("world.").is_empty());
+        assert_eq!(chunker.push(" Next"), vec!["Hello world.".to_string()]);
+        assert_eq!(
+            chunker.push(" sentence! More text"),
+            vec!["Next sentence!".to_string()]
+        );
+        assert_eq!(chunker.flush(), Some("More text".to_string()));
+        assert_eq!(chunker.flush(), None);
+    }
+
+    #[test]
+    fn handles_newlines_and_empty_flush() {
+        let mut chunker = SentenceChunker::new();
+        assert_eq!(
+            chunker.push("First line\nSecond"),
+            vec!["First line".to_string()]
+        );
+        assert_eq!(chunker.flush(), Some("Second".to_string()));
+        assert_eq!(chunker.flush(), None);
+    }
+}

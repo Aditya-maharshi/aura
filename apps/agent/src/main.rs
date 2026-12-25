@@ -1,4 +1,5 @@
 mod config;
+mod pipeline;
 mod room;
 
 use tokio_util::sync::CancellationToken;
