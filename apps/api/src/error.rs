@@ -1,0 +1,101 @@
+use aura_core::CoreError;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Serialize;
+use tracing::error;
+
+/// Contract C1 error envelope: `{"error":{"code":"string","message":"string"}}`.
+#[derive(Debug, Serialize)]
+pub struct ErrorEnvelope {
+    pub error: ErrorBody,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ErrorBody {
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<CoreError> for ApiError {
+    fn from(err: CoreError) -> Self {
+        match err {
+            CoreError::Validation(msg) => Self::new(StatusCode::BAD_REQUEST, "bad_request", msg),
+            CoreError::EmailTaken => Self::new(
+                StatusCode::CONFLICT,
+                "email_taken",
+                "An account with this email already exists.",
+            ),
+            CoreError::BadCredentials => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "bad_credentials",
+                "Invalid email or password.",
+            ),
+            CoreError::Unauthorized => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Authentication required.",
+            ),
+            CoreError::NotFound => Self::new(StatusCode::NOT_FOUND, "not_found", "Not found."),
+            CoreError::Database(detail) | CoreError::Crypto(detail) => {
+                error!(error = %detail, "internal server error");
+                Self::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "Internal server error.",
+                )
+            }
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = ErrorEnvelope {
+            error: ErrorBody {
+                code: self.code,
+                message: self.message,
+            },
+        };
+        (self.status, Json(body)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ApiError;
+    use aura_core::CoreError;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn maps_core_errors_to_contract_c1_codes() {
+        let email_taken: ApiError = CoreError::EmailTaken.into();
+        assert_eq!(email_taken.status, StatusCode::CONFLICT);
+        assert_eq!(email_taken.code, "email_taken");
+
+        let bad_creds: ApiError = CoreError::BadCredentials.into();
+        assert_eq!(bad_creds.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(bad_creds.code, "bad_credentials");
+
+        let unauth: ApiError = CoreError::Unauthorized.into();
+        assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(unauth.code, "unauthorized");
+    }
+}

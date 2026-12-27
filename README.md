@@ -24,8 +24,10 @@ This repository focuses on:
 .
 ├── .cargo/config.toml      # Windows MSVC static CRT alignment for libwebrtc
 ├── apps/
-│   └── agent/              # LiveKit voice worker (async Rust / Tokio)
+│   ├── agent/              # LiveKit voice worker (async Rust / Tokio)
+│   └── api/                # Axum HTTP API (/api/v1 auth & sessions)
 ├── crates/
+│   ├── core/               # Domain types, argon2 auth, SQLx Postgres layer
 │   └── providers/          # Shared provider error & streaming types
 ├── Cargo.toml
 ├── Cargo.lock
@@ -38,6 +40,9 @@ This repository focuses on:
 - [x] **Day 2 — Streaming STT adapter:** Provider-agnostic STT handle (`crates/providers`), Deepgram Flux WebSocket client (`linear16` 16 kHz mono), `TurnInfo` parser, bounded audio/event queues with non-blocking drop policy, privacy-safe turn logging (`metadata` at `info`, text at `debug`).
 - [x] **Day 3 — Streaming LLM + TTS pipeline:** Gemini SSE streaming (`x-goog-api-key`, `thinkingBudget: 0`), incremental `SentenceChunker`, Deepgram Aura-2 WebSocket TTS (24 kHz mono with odd-byte PCM carry buffer), LiveKit audio track publishing, word-boundary `"aura"` detection, early barge-in cancellation hook, per-turn latency milestone logging.
 - [x] **Day 4 — Resilience & retry policy:** Contract C5 retry-once on transient provider errors before audio playback, 29/29 unit tests passing (`fmt` + `clippy -D warnings`). Live audio/latency benchmark pending local LiveKit + API keys.
+- [x] **Day 5 — Core domain, DB & auth API:** `crates/core` (argon2id via `spawn_blocking`, HS256 session JWT, SQLx pool & embedded migrations), `apps/api` (`POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `GET /me`, HttpOnly cookies, C1 error envelope), 39/39 workspace tests passing.
+- [ ] Rooms, invite codes, consent & server-side LiveKit tokens
+- [ ] Next.js browser UI & 3-person audio test
 
 ## Verification Standards
 
