@@ -100,14 +100,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aura-providers",
+ "chrono",
  "dotenvy",
  "futures-util",
  "livekit",
  "livekit-api",
+ "serde",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

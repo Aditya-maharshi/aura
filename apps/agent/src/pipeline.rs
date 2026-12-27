@@ -1,3 +1,4 @@
+use crate::events::AgentState;
 use aura_providers::deepgram_tts::{start_tts_stream, DeepgramTtsConfig, DEFAULT_TTS_SAMPLE_RATE};
 use aura_providers::gemini::{start_gemini_stream, GeminiConfig};
 use aura_providers::llm::{ChatMessage, ChatRole};
@@ -6,9 +7,13 @@ use aura_providers::ProviderError;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::time::Instant;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
+
+pub const MAX_HISTORY_TURNS: usize = 12;
 
 const VOICE_SYSTEM_PROMPT: &str =
     "You are AURA, a helpful voice assistant in a live room. Reply in 1 to 2 short, natural spoken sentences with no markdown or bullet points.";
@@ -17,6 +22,38 @@ const VOICE_SYSTEM_PROMPT: &str =
 pub fn is_addressed(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric())
         .any(|word| word.eq_ignore_ascii_case("aura"))
+}
+
+/// Appends a turn to the bounded conversation history, dropping the oldest turn if over `max_turns`.
+pub fn append_bounded_history(
+    history: &mut VecDeque<ChatMessage>,
+    role: ChatRole,
+    text: String,
+    max_turns: usize,
+) {
+    if max_turns == 0 {
+        history.clear();
+        return;
+    }
+    while history.len() >= max_turns {
+        history.pop_front();
+    }
+    history.push_back(ChatMessage { role, text });
+}
+
+/// Events emitted by a running reply pipeline back to the room event loop.
+#[derive(Debug, Clone)]
+pub enum PipelineEvent {
+    State {
+        reply_id: u64,
+        state: AgentState,
+    },
+    Finished {
+        reply_id: u64,
+        text: String,
+        cancelled: bool,
+        failed: bool,
+    },
 }
 
 /// Incrementally buffers streamed LLM text deltas and yields speakable sentences.
@@ -113,12 +150,14 @@ impl TurnTimings {
 }
 
 pub struct ReplyParams {
-    pub user_text: String,
+    pub reply_id: u64,
+    pub messages: Vec<ChatMessage>,
     pub turn_end: Instant,
     pub llm_api_key: String,
     pub llm_model: String,
     pub deepgram_api_key: String,
     pub audio_source: NativeAudioSource,
+    pub event_tx: Option<mpsc::Sender<PipelineEvent>>,
     pub cancel: CancellationToken,
 }
 
@@ -134,12 +173,37 @@ pub fn should_retry_turn(err: &ProviderError, audio_played: bool, attempts: u8) 
 }
 
 enum AttemptOutcome {
-    Completed,
+    Completed {
+        reply_text: String,
+    },
     Cancelled,
     Failed {
         err: ProviderError,
         audio_played: bool,
     },
+}
+
+fn emit_state(event_tx: &Option<mpsc::Sender<PipelineEvent>>, reply_id: u64, state: AgentState) {
+    if let Some(tx) = event_tx {
+        let _ = tx.try_send(PipelineEvent::State { reply_id, state });
+    }
+}
+
+fn emit_finished(
+    event_tx: &Option<mpsc::Sender<PipelineEvent>>,
+    reply_id: u64,
+    text: String,
+    cancelled: bool,
+    failed: bool,
+) {
+    if let Some(tx) = event_tx {
+        let _ = tx.try_send(PipelineEvent::Finished {
+            reply_id,
+            text,
+            cancelled,
+            failed,
+        });
+    }
 }
 
 /// Runs one addressed turn: Gemini SSE -> sentence chunker -> Aura-2 TTS -> LiveKit audio.
@@ -148,15 +212,25 @@ pub async fn run_reply_turn(params: ReplyParams) {
     let mut timings = TurnTimings::new(params.turn_end);
     let mut attempts: u8 = 0;
 
+    emit_state(&params.event_tx, params.reply_id, AgentState::Thinking);
+
     loop {
         attempts += 1;
         match run_reply_attempt(&params, &mut timings).await {
-            AttemptOutcome::Completed => {
+            AttemptOutcome::Completed { reply_text } => {
                 timings.log_summary(false);
+                emit_finished(&params.event_tx, params.reply_id, reply_text, false, false);
                 break;
             }
             AttemptOutcome::Cancelled => {
                 timings.log_summary(true);
+                emit_finished(
+                    &params.event_tx,
+                    params.reply_id,
+                    String::new(),
+                    true,
+                    false,
+                );
                 break;
             }
             AttemptOutcome::Failed { err, audio_played } => {
@@ -174,7 +248,15 @@ pub async fn run_reply_turn(params: ReplyParams) {
                     error = %err,
                     "AI turn failed; returning to listening"
                 );
+                emit_state(&params.event_tx, params.reply_id, AgentState::Error);
                 timings.log_summary(params.cancel.is_cancelled());
+                emit_finished(
+                    &params.event_tx,
+                    params.reply_id,
+                    String::new(),
+                    params.cancel.is_cancelled(),
+                    true,
+                );
                 break;
             }
         }
@@ -184,24 +266,25 @@ pub async fn run_reply_turn(params: ReplyParams) {
 async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> AttemptOutcome {
     let mut gemini_cfg = GeminiConfig::new(params.llm_api_key.clone(), params.llm_model.clone());
     gemini_cfg.system_instruction = Some(VOICE_SYSTEM_PROMPT.to_string());
-    let messages = vec![ChatMessage {
-        role: ChatRole::User,
-        text: params.user_text.clone(),
-    }];
 
-    let llm_handle =
-        match start_gemini_stream(gemini_cfg, messages, params.cancel.child_token()).await {
-            Ok(h) => h,
-            Err(err) => {
-                if params.cancel.is_cancelled() {
-                    return AttemptOutcome::Cancelled;
-                }
-                return AttemptOutcome::Failed {
-                    err,
-                    audio_played: false,
-                };
+    let llm_handle = match start_gemini_stream(
+        gemini_cfg,
+        params.messages.clone(),
+        params.cancel.child_token(),
+    )
+    .await
+    {
+        Ok(h) => h,
+        Err(err) => {
+            if params.cancel.is_cancelled() {
+                return AttemptOutcome::Cancelled;
             }
-        };
+            return AttemptOutcome::Failed {
+                err,
+                audio_played: false,
+            };
+        }
+    };
 
     let tts_cfg = DeepgramTtsConfig::new(params.deepgram_api_key.clone(), DEFAULT_TTS_SAMPLE_RATE);
     let tts_handle = match start_tts_stream(tts_cfg, params.cancel.child_token()).await {
@@ -221,6 +304,7 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
     let tts_cmd_tx = tts_handle.cmd_tx;
     let mut tts_audio_rx = tts_handle.audio_rx;
     let mut chunker = SentenceChunker::new();
+    let mut reply_text = String::new();
     let mut llm_done = false;
     let mut cancelled = false;
     let mut first_err: Option<ProviderError> = None;
@@ -228,6 +312,8 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
     // Pump streamed TTS PCM frames straight into LiveKit concurrently with LLM generation.
     let audio_source = params.audio_source.clone();
     let audio_cancel = params.cancel.child_token();
+    let event_tx = params.event_tx.clone();
+    let reply_id = params.reply_id;
     let mut tts_first_byte_at: Option<u128> = None;
     let mut audio_published_at: Option<u128> = None;
     let turn_end = params.turn_end;
@@ -265,6 +351,7 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
                     }
                     if audio_published_at.is_none() {
                         audio_published_at = Some(turn_end.elapsed().as_millis());
+                        emit_state(&event_tx, reply_id, AgentState::Speaking);
                     }
                 }
                 Err(err) => {
@@ -296,6 +383,7 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
         match item {
             Ok(delta) => {
                 timings.mark_llm_first_token();
+                reply_text.push_str(&delta);
                 for sentence in chunker.push(&delta) {
                     debug!(sentence_len = sentence.len(), "sending sentence to TTS");
                     if tts_cmd_tx.send(TtsCommand::Speak(sentence)).await.is_err() {
@@ -337,13 +425,16 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
     } else if let Some(err) = first_err {
         AttemptOutcome::Failed { err, audio_played }
     } else {
-        AttemptOutcome::Completed
+        AttemptOutcome::Completed {
+            reply_text: reply_text.trim().to_string(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_addressed, SentenceChunker};
+    use super::{append_bounded_history, is_addressed, ChatMessage, ChatRole, SentenceChunker};
+    use std::collections::VecDeque;
 
     #[test]
     fn detects_aura_on_word_boundaries() {
@@ -378,6 +469,23 @@ mod tests {
         );
         assert_eq!(chunker.flush(), Some("Second".to_string()));
         assert_eq!(chunker.flush(), None);
+    }
+
+    #[test]
+    fn bounds_history_dropping_oldest_turns() {
+        let mut history: VecDeque<ChatMessage> = VecDeque::new();
+        for i in 0..15 {
+            let role = if i % 2 == 0 {
+                ChatRole::User
+            } else {
+                ChatRole::Model
+            };
+            append_bounded_history(&mut history, role, format!("turn-{i}"), 12);
+        }
+
+        assert_eq!(history.len(), 12);
+        assert_eq!(history.front().unwrap().text, "turn-3");
+        assert_eq!(history.back().unwrap().text, "turn-14");
     }
 
     #[test]
