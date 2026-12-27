@@ -29,6 +29,7 @@ This repository focuses on:
 ├── crates/
 │   ├── core/               # Domain types, argon2 auth, SQLx Postgres layer
 │   └── providers/          # Shared provider error & streaming types
+├── frontend/               # Next.js App Router UI (TypeScript, Tailwind, LiveKit)
 ├── Cargo.toml
 ├── Cargo.lock
 └── .env.example            # Required environment variable names (no secrets)
@@ -42,7 +43,8 @@ This repository focuses on:
 - [x] **Day 4 — Resilience & retry policy:** Contract C5 retry-once on transient provider errors before audio playback, 29/29 unit tests passing (`fmt` + `clippy -D warnings`). Live audio/latency benchmark pending local LiveKit + API keys.
 - [x] **Day 5 — Core domain, DB & auth API:** `crates/core` (argon2id via `spawn_blocking`, HS256 session JWT, SQLx pool & embedded migrations), `apps/api` (`POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `GET /me`, HttpOnly cookies, C1 error envelope), 39/39 workspace tests passing.
 - [x] **Day 6 — Rooms, invites, consent & LiveKit tokens:** Transactional room creation, `FOR UPDATE` row-locked 3-human invite join, idempotent consent storage, and server-side room-scoped LiveKit JWT minting (1 h TTL), 42/42 workspace tests passing.
-- [ ] Next.js browser UI & 3-person audio test
+- [x] **Day 7 — Next.js browser UI:** TypeScript strict + Tailwind v4 + LiveKit client SDK — sign-in/register, rooms lobby, consent dialog, live audio room with remote audio attachment, and always-visible connection/mic/AI status bar (`eslint` + `next build` clean).
+- [ ] Multi-speaker STT, room task ordering, mute & stop controls
 
 ## Verification Standards
 
