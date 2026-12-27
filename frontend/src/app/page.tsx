@@ -1,18 +1,21 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   createRoom,
   getMe,
   issueRoomToken,
   joinRoom,
+  listRoomSessions,
   listRooms,
   login,
   logout,
   register,
   Room,
+  RoomSessionInfo,
   User,
 } from "@/lib/api";
+import { SessionSummaryView } from "@/components/SessionSummaryView";
 import { StatusBar } from "@/components/StatusBar";
 import { VoiceRoom } from "@/components/VoiceRoom";
 
@@ -20,6 +23,22 @@ interface ActiveSession {
   room: Room;
   livekitUrl: string;
   token: string;
+}
+
+interface SummaryTarget {
+  room: Room;
+  sessionId: string;
+}
+
+function formatSessionDate(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 export default function HomePage() {
@@ -47,6 +66,19 @@ export default function HomePage() {
   const [tokenError, setTokenError] = useState<string | null>(null);
 
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
+  const [summaryTarget, setSummaryTarget] = useState<SummaryTarget | null>(null);
+
+  const [expandedRoomId, setExpandedRoomId] = useState<string | null>(null);
+  const [roomSessions, setRoomSessions] = useState<
+    Record<string, RoomSessionInfo[]>
+  >({});
+  const [sessionsLoadingRoomId, setSessionsLoadingRoomId] = useState<
+    string | null
+  >(null);
+  const [sessionsErrorByRoom, setSessionsErrorByRoom] = useState<
+    Record<string, string | null>
+  >({});
+  const historyAbortRef = useRef<AbortController | null>(null);
 
   const refreshRooms = useCallback(async () => {
     setRoomsLoading(true);
@@ -60,6 +92,34 @@ export default function HomePage() {
       );
     } finally {
       setRoomsLoading(false);
+    }
+  }, []);
+
+  const loadRoomSessions = useCallback(async (roomId: string) => {
+    historyAbortRef.current?.abort();
+    const controller = new AbortController();
+    historyAbortRef.current = controller;
+
+    setSessionsLoadingRoomId(roomId);
+    setSessionsErrorByRoom((prev) => ({ ...prev, [roomId]: null }));
+
+    try {
+      const sessions = await listRoomSessions(roomId, controller.signal);
+      if (controller.signal.aborted) return;
+      setRoomSessions((prev) => ({ ...prev, [roomId]: sessions }));
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setSessionsErrorByRoom((prev) => ({
+        ...prev,
+        [roomId]:
+          err instanceof Error
+            ? err.message
+            : "Failed to load session history.",
+      }));
+    } finally {
+      if (!controller.signal.aborted) {
+        setSessionsLoadingRoomId((curr) => (curr === roomId ? null : curr));
+      }
     }
   }, []);
 
@@ -81,6 +141,7 @@ export default function HomePage() {
     void loadSession();
     return () => {
       active = false;
+      historyAbortRef.current?.abort();
     };
   }, [refreshRooms]);
 
@@ -113,6 +174,9 @@ export default function HomePage() {
       setRooms([]);
       setConsentRoom(null);
       setActiveSession(null);
+      setSummaryTarget(null);
+      setExpandedRoomId(null);
+      setRoomSessions({});
     } catch (err) {
       setRoomsError(err instanceof Error ? err.message : "Sign out failed.");
     }
@@ -158,6 +222,7 @@ export default function HomePage() {
     setTokenError(null);
     try {
       const { livekit_url, token } = await issueRoomToken(consentRoom.id, true);
+      setSummaryTarget(null);
       setActiveSession({
         room: consentRoom,
         livekitUrl: livekit_url,
@@ -174,13 +239,50 @@ export default function HomePage() {
     }
   };
 
+  const handleToggleHistory = (roomId: string) => {
+    if (expandedRoomId === roomId) {
+      historyAbortRef.current?.abort();
+      setExpandedRoomId(null);
+      return;
+    }
+    setExpandedRoomId(roomId);
+    void loadRoomSessions(roomId);
+  };
+
   if (activeSession) {
     return (
       <VoiceRoom
         room={activeSession.room}
         livekitUrl={activeSession.livekitUrl}
         token={activeSession.token}
-        onLeave={() => setActiveSession(null)}
+        onLeave={() => {
+          const roomId = activeSession.room.id;
+          setActiveSession(null);
+          if (expandedRoomId === roomId) {
+            void loadRoomSessions(roomId);
+          }
+        }}
+        onSessionEnded={(sessionId) => {
+          const endedRoom = activeSession.room;
+          setActiveSession(null);
+          setSummaryTarget({ room: endedRoom, sessionId });
+        }}
+      />
+    );
+  }
+
+  if (summaryTarget) {
+    return (
+      <SessionSummaryView
+        room={summaryTarget.room}
+        sessionId={summaryTarget.sessionId}
+        onBackToLobby={() => {
+          const roomId = summaryTarget.room.id;
+          setSummaryTarget(null);
+          if (expandedRoomId === roomId) {
+            void loadRoomSessions(roomId);
+          }
+        }}
       />
     );
   }
@@ -208,7 +310,11 @@ export default function HomePage() {
         )}
       </header>
 
-      <StatusBar connection="disconnected" micEnabled={false} aiState="listening" />
+      <StatusBar
+        connection="disconnected"
+        micEnabled={false}
+        aiState="listening"
+      />
 
       {bootLoading ? (
         <section className="rounded-2xl border border-white/10 bg-[#151A24] p-6 text-sm text-[#F5F7FA]/70">
@@ -388,33 +494,140 @@ export default function HomePage() {
               </p>
             ) : (
               <ul className="grid gap-3">
-                {rooms.map((room) => (
-                  <li
-                    key={room.id}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#090B10]/60 px-4 py-3"
-                  >
-                    <div>
-                      <p className="text-sm font-medium">{room.name}</p>
-                      <p className="text-xs text-[#F5F7FA]/55">
-                        Invite:{" "}
-                        <span className="font-mono text-[#F5F7FA]">
-                          {room.invite_code}
-                        </span>
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConsentRoom(room);
-                        setConsentChecked(false);
-                        setTokenError(null);
-                      }}
-                      className="rounded-lg bg-[#9878FF] px-4 py-2 text-sm font-medium text-[#090B10]"
+                {rooms.map((room) => {
+                  const isExpanded = expandedRoomId === room.id;
+                  const sessions = roomSessions[room.id] ?? [];
+                  const isSessionsLoading = sessionsLoadingRoomId === room.id;
+                  const sessionsError = sessionsErrorByRoom[room.id] ?? null;
+
+                  return (
+                    <li
+                      key={room.id}
+                      className="rounded-xl border border-white/10 bg-[#090B10]/60 px-4 py-3"
                     >
-                      Enter room
-                    </button>
-                  </li>
-                ))}
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <p className="text-sm font-medium">{room.name}</p>
+                          <p className="text-xs text-[#F5F7FA]/55">
+                            Invite:{" "}
+                            <span className="font-mono text-[#F5F7FA]">
+                              {room.invite_code}
+                            </span>
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleHistory(room.id)}
+                            aria-expanded={isExpanded}
+                            className="rounded-lg border border-white/15 bg-[#151A24] px-3 py-2 text-xs font-medium text-[#F5F7FA]/85 hover:border-white/30"
+                          >
+                            {isExpanded ? "Hide history" : "Past calls"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConsentRoom(room);
+                              setConsentChecked(false);
+                              setTokenError(null);
+                            }}
+                            className="rounded-lg bg-[#9878FF] px-4 py-2 text-sm font-medium text-[#090B10]"
+                          >
+                            Enter room
+                          </button>
+                        </div>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="mt-3 border-t border-white/10 pt-3">
+                          <div className="mb-2 flex items-center justify-between">
+                            <span className="text-xs font-medium text-[#F5F7FA]/75">
+                              Session history
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void loadRoomSessions(room.id)}
+                              disabled={isSessionsLoading}
+                              className="text-xs text-[#46C9F5] hover:underline disabled:opacity-50"
+                            >
+                              {isSessionsLoading ? "Loading..." : "Refresh"}
+                            </button>
+                          </div>
+
+                          {sessionsError && (
+                            <div
+                              role="alert"
+                              className="mb-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200"
+                            >
+                              {sessionsError}
+                            </div>
+                          )}
+
+                          {isSessionsLoading && sessions.length === 0 ? (
+                            <p className="text-xs text-[#F5F7FA]/55">
+                              Loading past calls...
+                            </p>
+                          ) : sessions.length === 0 ? (
+                            <p className="text-xs text-[#F5F7FA]/55">
+                              No sessions recorded for this room yet.
+                            </p>
+                          ) : (
+                            <ul className="grid gap-2">
+                              {sessions.map((session) => (
+                                <li
+                                  key={session.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#151A24] px-3 py-2 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-[#F5F7FA]/85">
+                                      {formatSessionDate(session.started_at)}
+                                    </span>
+                                    <span
+                                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium capitalize ${
+                                        session.ended_at === null
+                                          ? "bg-[#46C9F5]/20 text-[#46C9F5]"
+                                          : session.summary_status === "ready"
+                                            ? "bg-[#46C9F5]/15 text-[#46C9F5]"
+                                            : session.summary_status ===
+                                                "pending"
+                                              ? "bg-[#9878FF]/20 text-[#C6B5FF]"
+                                              : session.summary_status ===
+                                                  "failed"
+                                                ? "bg-red-500/20 text-red-300"
+                                                : "bg-white/10 text-[#F5F7FA]/70"
+                                      }`}
+                                    >
+                                      {session.ended_at === null
+                                        ? "Live"
+                                        : session.summary_status
+                                          ? `Summary: ${session.summary_status}`
+                                          : "Ended"}
+                                    </span>
+                                  </div>
+
+                                  {session.ended_at !== null && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSummaryTarget({
+                                          room,
+                                          sessionId: session.id,
+                                        })
+                                      }
+                                      className="rounded-md border border-[#9878FF]/50 bg-[#9878FF]/15 px-2.5 py-1 text-xs font-medium text-[#F5F7FA] hover:bg-[#9878FF]/25"
+                                    >
+                                      View summary
+                                    </button>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </section>

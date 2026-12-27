@@ -2,12 +2,13 @@ use crate::events::AgentState;
 use aura_providers::deepgram_tts::{start_tts_stream, DeepgramTtsConfig, DEFAULT_TTS_SAMPLE_RATE};
 use aura_providers::gemini::{start_gemini_stream, GeminiConfig};
 use aura_providers::llm::{ChatMessage, ChatRole};
-use aura_providers::tts::TtsCommand;
+use aura_providers::tts::{TtsCommand, TtsEvent};
 use aura_providers::ProviderError;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -172,11 +173,69 @@ pub fn should_retry_turn(err: &ProviderError, audio_played: bool, attempts: u8) 
     )
 }
 
+/// Tracks per-sentence TTS synthesis and playback progress so barge-in saves only
+/// the sentences whose audio actually reached LiveKit.
+#[derive(Debug, Default)]
+pub struct PlaybackTracker {
+    queued_sentences: VecDeque<String>,
+    played_sentences: Vec<String>,
+    current_sentence_started: bool,
+    audio_played: bool,
+}
+
+impl PlaybackTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_sentence(&mut self, sentence: String) {
+        self.queued_sentences.push_back(sentence);
+    }
+
+    pub fn mark_audio_played(&mut self) {
+        self.audio_played = true;
+        self.current_sentence_started = true;
+    }
+
+    pub fn mark_flushed(&mut self) {
+        if let Some(sentence) = self.queued_sentences.pop_front() {
+            self.played_sentences.push(sentence);
+        }
+        self.current_sentence_started = false;
+    }
+
+    pub fn audio_played(&self) -> bool {
+        self.audio_played
+    }
+
+    /// Returns only the text whose audio was actually played to LiveKit.
+    pub fn played_text(&self) -> String {
+        if !self.audio_played {
+            return String::new();
+        }
+        let mut parts: Vec<&str> = self.played_sentences.iter().map(String::as_str).collect();
+        if self.current_sentence_started {
+            if let Some(current) = self.queued_sentences.front() {
+                parts.push(current.as_str());
+            }
+        }
+        parts.join(" ")
+    }
+}
+
+fn lock_tracker(tracker: &Mutex<PlaybackTracker>) -> MutexGuard<'_, PlaybackTracker> {
+    tracker
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 enum AttemptOutcome {
     Completed {
         reply_text: String,
     },
-    Cancelled,
+    Cancelled {
+        played_text: String,
+    },
     Failed {
         err: ProviderError,
         audio_played: bool,
@@ -222,15 +281,9 @@ pub async fn run_reply_turn(params: ReplyParams) {
                 emit_finished(&params.event_tx, params.reply_id, reply_text, false, false);
                 break;
             }
-            AttemptOutcome::Cancelled => {
+            AttemptOutcome::Cancelled { played_text } => {
                 timings.log_summary(true);
-                emit_finished(
-                    &params.event_tx,
-                    params.reply_id,
-                    String::new(),
-                    true,
-                    false,
-                );
+                emit_finished(&params.event_tx, params.reply_id, played_text, true, false);
                 break;
             }
             AttemptOutcome::Failed { err, audio_played } => {
@@ -277,7 +330,9 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
         Ok(h) => h,
         Err(err) => {
             if params.cancel.is_cancelled() {
-                return AttemptOutcome::Cancelled;
+                return AttemptOutcome::Cancelled {
+                    played_text: String::new(),
+                };
             }
             return AttemptOutcome::Failed {
                 err,
@@ -291,7 +346,9 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
         Ok(h) => h,
         Err(err) => {
             if params.cancel.is_cancelled() {
-                return AttemptOutcome::Cancelled;
+                return AttemptOutcome::Cancelled {
+                    played_text: String::new(),
+                };
             }
             return AttemptOutcome::Failed {
                 err,
@@ -302,12 +359,14 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
 
     let mut llm_rx = llm_handle.chunk_rx;
     let tts_cmd_tx = tts_handle.cmd_tx;
-    let mut tts_audio_rx = tts_handle.audio_rx;
+    let mut tts_event_rx = tts_handle.event_rx;
     let mut chunker = SentenceChunker::new();
     let mut reply_text = String::new();
     let mut llm_done = false;
     let mut cancelled = false;
     let mut first_err: Option<ProviderError> = None;
+
+    let tracker = Arc::new(Mutex::new(PlaybackTracker::new()));
 
     // Pump streamed TTS PCM frames straight into LiveKit concurrently with LLM generation.
     let audio_source = params.audio_source.clone();
@@ -317,6 +376,7 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
     let mut tts_first_byte_at: Option<u128> = None;
     let mut audio_published_at: Option<u128> = None;
     let turn_end = params.turn_end;
+    let play_tracker = Arc::clone(&tracker);
 
     let play_task = tokio::spawn(async move {
         let mut tts_err: Option<ProviderError> = None;
@@ -326,14 +386,14 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
                     audio_source.clear_buffer();
                     return (tts_first_byte_at, audio_published_at, true, tts_err);
                 }
-                next = tts_audio_rx.recv() => match next {
+                next = tts_event_rx.recv() => match next {
                     Some(item) => item,
                     None => break,
                 }
             };
 
             match item {
-                Ok(chunk) => {
+                Ok(TtsEvent::Audio(chunk)) => {
                     if tts_first_byte_at.is_none() {
                         tts_first_byte_at = Some(turn_end.elapsed().as_millis());
                     }
@@ -349,10 +409,18 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
                         )));
                         return (tts_first_byte_at, audio_published_at, false, tts_err);
                     }
+                    {
+                        let mut guard = lock_tracker(&play_tracker);
+                        guard.mark_audio_played();
+                    }
                     if audio_published_at.is_none() {
                         audio_published_at = Some(turn_end.elapsed().as_millis());
                         emit_state(&event_tx, reply_id, AgentState::Speaking);
                     }
+                }
+                Ok(TtsEvent::Flushed) => {
+                    let mut guard = lock_tracker(&play_tracker);
+                    guard.mark_flushed();
                 }
                 Err(err) => {
                     tts_err = Some(err);
@@ -386,7 +454,13 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
                 reply_text.push_str(&delta);
                 for sentence in chunker.push(&delta) {
                     debug!(sentence_len = sentence.len(), "sending sentence to TTS");
-                    if tts_cmd_tx.send(TtsCommand::Speak(sentence)).await.is_err() {
+                    {
+                        let mut guard = lock_tracker(&tracker);
+                        guard.push_sentence(sentence.clone());
+                    }
+                    if tts_cmd_tx.send(TtsCommand::Speak(sentence)).await.is_err()
+                        || tts_cmd_tx.send(TtsCommand::Flush).await.is_err()
+                    {
                         llm_done = true;
                         break;
                     }
@@ -402,9 +476,14 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
     if !cancelled && first_err.is_none() {
         if let Some(tail) = chunker.flush() {
             debug!(sentence_len = tail.len(), "sending final sentence to TTS");
-            let _ = tts_cmd_tx.send(TtsCommand::Speak(tail)).await;
+            {
+                let mut guard = lock_tracker(&tracker);
+                guard.push_sentence(tail.clone());
+            }
+            if tts_cmd_tx.send(TtsCommand::Speak(tail)).await.is_ok() {
+                let _ = tts_cmd_tx.send(TtsCommand::Flush).await;
+            }
         }
-        let _ = tts_cmd_tx.send(TtsCommand::Flush).await;
     }
 
     drop(tts_cmd_tx);
@@ -421,7 +500,11 @@ async fn run_reply_attempt(params: &ReplyParams, timings: &mut TurnTimings) -> A
     }
 
     if cancelled {
-        AttemptOutcome::Cancelled
+        let played_text = {
+            let guard = lock_tracker(&tracker);
+            guard.played_text()
+        };
+        AttemptOutcome::Cancelled { played_text }
     } else if let Some(err) = first_err {
         AttemptOutcome::Failed { err, audio_played }
     } else {
@@ -534,5 +617,42 @@ mod tests {
             false,
             1
         ));
+    }
+
+    #[test]
+    fn playback_tracker_returns_empty_when_cancelled_before_any_audio() {
+        use super::PlaybackTracker;
+
+        let mut tracker = PlaybackTracker::new();
+        tracker.push_sentence("First sentence.".to_string());
+        tracker.push_sentence("Second sentence.".to_string());
+
+        assert!(!tracker.audio_played());
+        assert_eq!(tracker.played_text(), "");
+    }
+
+    #[test]
+    fn playback_tracker_returns_only_played_and_active_sentences_on_barge_in() {
+        use super::PlaybackTracker;
+
+        let mut tracker = PlaybackTracker::new();
+        tracker.push_sentence("First sentence.".to_string());
+        tracker.push_sentence("Second sentence.".to_string());
+        tracker.push_sentence("Third sentence.".to_string());
+
+        // First sentence audio plays and flushes.
+        tracker.mark_audio_played();
+        tracker.mark_flushed();
+        // Second sentence hasn't played any audio yet -> only first sentence returned.
+        assert!(tracker.audio_played());
+        assert_eq!(tracker.played_text(), "First sentence.");
+
+        // Second sentence audio starts playing, then barge-in happens before flush.
+        tracker.mark_audio_played();
+        assert_eq!(tracker.played_text(), "First sentence. Second sentence.");
+
+        // Second sentence flushes, third hasn't started -> third is excluded.
+        tracker.mark_flushed();
+        assert_eq!(tracker.played_text(), "First sentence. Second sentence.");
     }
 }

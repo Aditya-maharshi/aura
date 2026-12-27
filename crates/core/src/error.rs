@@ -20,6 +20,10 @@ pub enum CoreError {
     NotMember,
     #[error("consent is required before joining")]
     ConsentRequired,
+    #[error("agent session is already running")]
+    AlreadyRunning,
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
     #[error("internal database error: {0}")]
     Database(String),
     #[error("crypto error: {0}")]

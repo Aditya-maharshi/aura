@@ -1,13 +1,12 @@
-mod config;
-mod error;
-mod routes;
-
 use anyhow::Context;
+use aura_api::routes::AppState;
+use aura_api::{config, routes};
 use aura_core::db;
 use axum::http::header::{CONTENT_TYPE, COOKIE};
 use axum::http::{HeaderValue, Method};
 use axum::Router;
-use routes::AppState;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
@@ -33,6 +32,12 @@ async fn main() -> anyhow::Result<()> {
         .allow_headers([CONTENT_TYPE, COOKIE])
         .allow_credentials(true);
 
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .context("failed to build internal HTTP client")?;
+    let shutdown = CancellationToken::new();
+
     let state = AppState {
         pool,
         session_secret: cfg.session_secret,
@@ -40,6 +45,12 @@ async fn main() -> anyhow::Result<()> {
         livekit_api_key: cfg.livekit_api_key,
         livekit_api_secret: cfg.livekit_api_secret,
         cookie_secure: cfg.cookie_secure,
+        agent_url: cfg.agent_url,
+        internal_api_key: cfg.internal_api_key,
+        llm_api_key: cfg.llm_api_key,
+        llm_model: cfg.llm_model,
+        http_client,
+        shutdown: shutdown.clone(),
     };
 
     let app = Router::new()
@@ -53,17 +64,18 @@ async fn main() -> anyhow::Result<()> {
     info!(addr = %cfg.api_addr, "aura-api listening");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown))
         .await
         .context("aura-api server error")?;
 
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(shutdown: CancellationToken) {
     if let Err(err) = tokio::signal::ctrl_c().await {
         warn!(error = %err, "failed to listen for ctrl+c");
-        return;
+    } else {
+        info!("ctrl+c received, shutting down api server");
     }
-    info!("ctrl+c received, shutting down api server");
+    shutdown.cancel();
 }

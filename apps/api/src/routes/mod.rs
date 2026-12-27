@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod rooms;
+pub mod sessions;
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -7,6 +8,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -16,6 +18,12 @@ pub struct AppState {
     pub livekit_api_key: String,
     pub livekit_api_secret: String,
     pub cookie_secure: bool,
+    pub agent_url: String,
+    pub internal_api_key: Option<String>,
+    pub llm_api_key: Option<String>,
+    pub llm_model: String,
+    pub http_client: reqwest::Client,
+    pub shutdown: CancellationToken,
 }
 
 pub fn api_router(state: AppState) -> Router {
@@ -28,6 +36,15 @@ pub fn api_router(state: AppState) -> Router {
         .route("/rooms", post(rooms::create_room).get(rooms::list_rooms))
         .route("/rooms/join", post(rooms::join_room))
         .route("/rooms/{id}/token", post(rooms::issue_token))
+        .route("/rooms/{id}/agent/start", post(sessions::start_agent))
+        .route("/rooms/{id}/agent/stop", post(sessions::stop_agent))
+        .route("/rooms/{id}/sessions", get(sessions::list_room_sessions))
+        .route("/sessions/{id}/transcript", get(sessions::get_transcript))
+        .route("/sessions/{id}/summary", get(sessions::get_summary))
+        .route(
+            "/sessions/{id}/summary/retry",
+            post(sessions::retry_summary),
+        )
         .with_state(state)
 }
 

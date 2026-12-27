@@ -1,10 +1,15 @@
 use anyhow::{bail, Context};
 use std::fmt;
 
+const DEFAULT_AGENT_ADDR: &str = "127.0.0.1:8081";
 const DEFAULT_SPIKE_ROOM: &str = "spike";
 const DEFAULT_LLM_MODEL: &str = "gemini-2.5-flash";
 
+#[derive(Clone)]
 pub struct Config {
+    pub agent_addr: String,
+    pub internal_api_key: Option<String>,
+    pub database_url: Option<String>,
     pub livekit_url: String,
     pub livekit_api_key: String,
     pub livekit_api_secret: String,
@@ -14,24 +19,25 @@ pub struct Config {
     pub spike_room: String,
 }
 
+fn redact_optional(val: &Option<String>) -> &'static str {
+    if val.is_some() {
+        "[REDACTED]"
+    } else {
+        "<unset>"
+    }
+}
+
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let dg_state = if self.deepgram_api_key.is_some() {
-            "[REDACTED]"
-        } else {
-            "<unset>"
-        };
-        let llm_state = if self.llm_api_key.is_some() {
-            "[REDACTED]"
-        } else {
-            "<unset>"
-        };
         f.debug_struct("Config")
+            .field("agent_addr", &self.agent_addr)
+            .field("internal_api_key", &redact_optional(&self.internal_api_key))
+            .field("database_url", &redact_optional(&self.database_url))
             .field("livekit_url", &self.livekit_url)
             .field("livekit_api_key", &"[REDACTED]")
             .field("livekit_api_secret", &"[REDACTED]")
-            .field("deepgram_api_key", &dg_state)
-            .field("llm_api_key", &llm_state)
+            .field("deepgram_api_key", &redact_optional(&self.deepgram_api_key))
+            .field("llm_api_key", &redact_optional(&self.llm_api_key))
             .field("llm_model", &self.llm_model)
             .field("spike_room", &self.spike_room)
             .finish()
@@ -48,25 +54,21 @@ impl Config {
     where
         F: Fn(&str) -> Option<String>,
     {
+        let agent_addr = optional_var(&lookup, "AGENT_ADDR", DEFAULT_AGENT_ADDR);
+        let internal_api_key = optional_secret(&lookup, "INTERNAL_API_KEY");
+        let database_url = optional_secret(&lookup, "DATABASE_URL");
         let livekit_url = required_var(&lookup, "LIVEKIT_URL")?;
         let livekit_api_key = required_var(&lookup, "LIVEKIT_API_KEY")?;
         let livekit_api_secret = required_var(&lookup, "LIVEKIT_API_SECRET")?;
-        let deepgram_api_key = lookup("DEEPGRAM_API_KEY")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let llm_api_key = lookup("LLM_API_KEY")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty());
-        let llm_model = lookup("LLM_MODEL")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string());
-        let spike_room = lookup("SPIKE_ROOM")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_SPIKE_ROOM.to_string());
+        let deepgram_api_key = optional_secret(&lookup, "DEEPGRAM_API_KEY");
+        let llm_api_key = optional_secret(&lookup, "LLM_API_KEY");
+        let llm_model = optional_var(&lookup, "LLM_MODEL", DEFAULT_LLM_MODEL);
+        let spike_room = optional_var(&lookup, "SPIKE_ROOM", DEFAULT_SPIKE_ROOM);
 
         Ok(Self {
+            agent_addr,
+            internal_api_key,
+            database_url,
             livekit_url,
             livekit_api_key,
             livekit_api_secret,
@@ -76,6 +78,25 @@ impl Config {
             spike_room,
         })
     }
+}
+
+fn optional_var<F>(lookup: &F, name: &str, default: &str) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(name)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn optional_secret<F>(lookup: &F, name: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(name)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn required_var<F>(lookup: &F, name: &str) -> anyhow::Result<String>
@@ -157,6 +178,11 @@ mod tests {
             ("LIVEKIT_API_SECRET", "super-secret-value"),
             ("DEEPGRAM_API_KEY", "super-secret-dg"),
             ("LLM_API_KEY", "super-secret-llm"),
+            ("INTERNAL_API_KEY", "super-secret-internal"),
+            (
+                "DATABASE_URL",
+                "postgres://user:super-secret-db@localhost/db",
+            ),
         ]))
         .expect("valid config should load");
 
@@ -165,20 +191,29 @@ mod tests {
         assert!(!rendered.contains("super-secret-value"));
         assert!(!rendered.contains("super-secret-dg"));
         assert!(!rendered.contains("super-secret-llm"));
+        assert!(!rendered.contains("super-secret-internal"));
+        assert!(!rendered.contains("super-secret-db"));
         assert!(rendered.contains("[REDACTED]"));
         assert_eq!(cfg.llm_model, "gemini-2.5-flash");
+        assert_eq!(cfg.agent_addr, "127.0.0.1:8081");
     }
 
     #[test]
-    fn optional_deepgram_key_treats_blank_as_none() {
+    fn optional_keys_treat_blank_as_none_and_custom_addr() {
         let cfg = Config::from_lookup(map_lookup(&[
+            ("AGENT_ADDR", "0.0.0.0:9090"),
             ("LIVEKIT_URL", "ws://localhost:7880"),
             ("LIVEKIT_API_KEY", "testkey"),
             ("LIVEKIT_API_SECRET", "testsecret"),
             ("DEEPGRAM_API_KEY", "   "),
+            ("INTERNAL_API_KEY", "  "),
+            ("DATABASE_URL", ""),
         ]))
-        .expect("blank DEEPGRAM_API_KEY should be accepted as None");
+        .expect("blank optional keys should be accepted as None");
 
+        assert_eq!(cfg.agent_addr, "0.0.0.0:9090");
         assert_eq!(cfg.deepgram_api_key, None);
+        assert_eq!(cfg.internal_api_key, None);
+        assert_eq!(cfg.database_url, None);
     }
 }

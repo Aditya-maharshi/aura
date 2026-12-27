@@ -1,4 +1,4 @@
-use crate::tts::{decode_linear16_le_bytes, TtsAudioChunk, TtsCommand, TtsStreamHandle};
+use crate::tts::{decode_linear16_le_bytes, TtsAudioChunk, TtsCommand, TtsEvent, TtsStreamHandle};
 use crate::ProviderError;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -77,16 +77,28 @@ struct TtsControlMessage {
     message: Option<String>,
 }
 
+/// Parsed control frame outcome from Deepgram `/v1/speak`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtsControlEvent {
+    Ignored,
+    Flushed,
+}
+
 /// Parses a JSON text frame from Deepgram `/v1/speak`.
-/// Returns `Ok(())` for benign control acknowledgements and `Err` for errors.
-pub fn parse_tts_control(raw: &str) -> Result<(), ProviderError> {
+/// Returns `Ok(TtsControlEvent::Flushed)` for `"Flushed"`, `Ok(TtsControlEvent::Ignored)`
+/// for other benign control acknowledgements, and `Err` for server errors.
+pub fn parse_tts_control(raw: &str) -> Result<TtsControlEvent, ProviderError> {
     let msg: TtsControlMessage = serde_json::from_str(raw)
         .map_err(|err| ProviderError::InvalidResponse(format!("invalid TTS JSON: {err}")))?;
 
     match msg.msg_type.as_str() {
-        "Metadata" | "Flushed" | "Cleared" | "Warning" => {
+        "Flushed" => {
+            debug!("TTS Flushed control message");
+            Ok(TtsControlEvent::Flushed)
+        }
+        "Metadata" | "Cleared" | "Warning" => {
             debug!(msg_type = %msg.msg_type, "TTS control message");
-            Ok(())
+            Ok(TtsControlEvent::Ignored)
         }
         "Error" | "FatalError" => {
             let detail = msg
@@ -97,7 +109,7 @@ pub fn parse_tts_control(raw: &str) -> Result<(), ProviderError> {
         }
         other => {
             debug!(msg_type = %other, "ignoring unknown TTS control message");
-            Ok(())
+            Ok(TtsControlEvent::Ignored)
         }
     }
 }
@@ -153,8 +165,8 @@ pub async fn start_tts_stream(
 
     let (mut ws_sink, mut ws_source) = ws_stream.split();
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<TtsCommand>(CMD_QUEUE_CAPACITY);
-    let (audio_tx, audio_rx) =
-        mpsc::channel::<Result<TtsAudioChunk, ProviderError>>(AUDIO_QUEUE_CAPACITY);
+    let (event_tx, event_rx) =
+        mpsc::channel::<Result<TtsEvent, ProviderError>>(AUDIO_QUEUE_CAPACITY);
 
     tokio::spawn(async move {
         let mut odd_byte_remainder: Option<u8> = None;
@@ -180,13 +192,13 @@ pub async fn start_tts_stream(
                     match tokio::time::timeout(SEND_TIMEOUT, ws_sink.send(Message::Text(payload.into()))).await {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
-                            let _ = audio_tx.try_send(Err(ProviderError::Unavailable(format!(
+                            let _ = event_tx.try_send(Err(ProviderError::Unavailable(format!(
                                 "TTS send failed: {err}"
                             ))));
                             break "send_error";
                         }
                         Err(_) => {
-                            let _ = audio_tx.try_send(Err(ProviderError::Timeout(
+                            let _ = event_tx.try_send(Err(ProviderError::Timeout(
                                 "TTS send timed out".into(),
                             )));
                             break "send_timeout";
@@ -203,16 +215,24 @@ pub async fn start_tts_stream(
                                     sample_rate: config.sample_rate,
                                     channels: 1,
                                 };
-                                if audio_tx.send(Ok(chunk)).await.is_err() {
+                                if event_tx.send(Ok(TtsEvent::Audio(chunk))).await.is_err() {
                                     break "audio_receiver_closed";
                                 }
                             }
                         }
                         Some(Ok(Message::Text(text))) => {
-                            if let Err(err) = parse_tts_control(text.as_str()) {
-                                warn!(error = %err, "TTS server error");
-                                let _ = audio_tx.try_send(Err(err));
-                                break "server_error";
+                            match parse_tts_control(text.as_str()) {
+                                Ok(TtsControlEvent::Flushed) => {
+                                    if event_tx.send(Ok(TtsEvent::Flushed)).await.is_err() {
+                                        break "audio_receiver_closed";
+                                    }
+                                }
+                                Ok(TtsControlEvent::Ignored) => {}
+                                Err(err) => {
+                                    warn!(error = %err, "TTS server error");
+                                    let _ = event_tx.try_send(Err(err));
+                                    break "server_error";
+                                }
                             }
                         }
                         Some(Ok(Message::Close(_))) | None => {
@@ -220,7 +240,7 @@ pub async fn start_tts_stream(
                         }
                         Some(Ok(_)) => {}
                         Some(Err(err)) => {
-                            let _ = audio_tx.try_send(Err(ProviderError::Unavailable(format!(
+                            let _ = event_tx.try_send(Err(ProviderError::Unavailable(format!(
                                 "TTS receive failed: {err}"
                             ))));
                             break "receive_error";
@@ -239,12 +259,14 @@ pub async fn start_tts_stream(
         info!(reason = close_reason, "closed Deepgram Aura-2 TTS stream");
     });
 
-    Ok(TtsStreamHandle { cmd_tx, audio_rx })
+    Ok(TtsStreamHandle { cmd_tx, event_rx })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_tts_url, parse_tts_control, serialize_tts_command, DeepgramTtsConfig};
+    use super::{
+        build_tts_url, parse_tts_control, serialize_tts_command, DeepgramTtsConfig, TtsControlEvent,
+    };
     use crate::tts::TtsCommand;
     use crate::ProviderError;
 
@@ -283,11 +305,37 @@ mod tests {
 
     #[test]
     fn parses_tts_control_messages() {
-        assert_eq!(parse_tts_control(r#"{"type":"Flushed"}"#), Ok(()));
-        assert_eq!(parse_tts_control(r#"{"type":"Cleared"}"#), Ok(()));
+        assert_eq!(
+            parse_tts_control(r#"{"type":"Flushed","sequence_id":0}"#),
+            Ok(TtsControlEvent::Flushed)
+        );
+        assert_eq!(
+            parse_tts_control(r#"{"type":"Cleared"}"#),
+            Ok(TtsControlEvent::Ignored)
+        );
+        assert_eq!(
+            parse_tts_control(r#"{"type":"Metadata","request_id":"req-1"}"#),
+            Ok(TtsControlEvent::Ignored)
+        );
+        assert_eq!(
+            parse_tts_control(r#"{"type":"Warning","description":"slow"}"#),
+            Ok(TtsControlEvent::Ignored)
+        );
+        assert_eq!(
+            parse_tts_control(r#"{"type":"UnknownFrame"}"#),
+            Ok(TtsControlEvent::Ignored)
+        );
         assert_eq!(
             parse_tts_control(r#"{"type":"Error","description":"bad voice"}"#),
             Err(ProviderError::Unavailable("bad voice".to_string()))
         );
+        assert_eq!(
+            parse_tts_control(r#"{"type":"FatalError","message":"auth failed"}"#),
+            Err(ProviderError::Unavailable("auth failed".to_string()))
+        );
+        assert!(matches!(
+            parse_tts_control("not json"),
+            Err(ProviderError::InvalidResponse(_))
+        ));
     }
 }

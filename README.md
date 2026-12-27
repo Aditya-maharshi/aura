@@ -45,7 +45,8 @@ This repository focuses on:
 - [x] **Day 6 — Rooms, invites, consent & LiveKit tokens:** Transactional room creation, `FOR UPDATE` row-locked 3-human invite join, idempotent consent storage, and server-side room-scoped LiveKit JWT minting (1 h TTL), 42/42 workspace tests passing.
 - [x] **Day 7 — Next.js browser UI:** TypeScript strict + Tailwind v4 + LiveKit client SDK — sign-in/register, rooms lobby, consent dialog, live audio room with remote audio attachment, and always-visible connection/mic/AI status bar (`eslint` + `next build` clean).
 - [x] **Days 8–10 — Multi-speaker voice & controls (TG3):** Per-track Deepgram Flux STT streams, single room task ordering turns by speech start, bounded 12-turn conversation context, Contract C4 data-channel events (`agent.state`, `transcript.*`, `agent.ask`, `agent.mute`), and **Ask AURA / Mute AURA** controls in the UI (49/49 Rust tests + `eslint` + `next build` passing).
-- [ ] Live transcript UI, session persistence & summary
+- [x] **Days 11–12 — Live transcript, persistence & summary (TG4):** Session/turn persistence (`turns` with `interrupted` flag), C2 internal agent server (constant-time `x-internal-key`), C1 transcript/summary/agent start-stop endpoints with membership checks, Gemini post-call summary generation with `pending`/`ready`/`failed` retry UI, and live transcript display (74/74 Rust tests + `eslint` + `next build` passing).
+- [ ] Failure handling, deployment & final demo (TG5)
 
 ## Verification Standards
 

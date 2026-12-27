@@ -45,15 +45,22 @@ pub fn decode_linear16_le_bytes(bytes: &[u8], remainder: &mut Option<u8>) -> Vec
     samples
 }
 
+/// Events emitted by a running streaming TTS session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TtsEvent {
+    Audio(TtsAudioChunk),
+    Flushed,
+}
+
 /// Handle to a running, cancellable streaming TTS session.
 pub struct TtsStreamHandle {
     pub cmd_tx: mpsc::Sender<TtsCommand>,
-    pub audio_rx: mpsc::Receiver<Result<TtsAudioChunk, ProviderError>>,
+    pub event_rx: mpsc::Receiver<Result<TtsEvent, ProviderError>>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::decode_linear16_le_bytes;
+    use super::{decode_linear16_le_bytes, TtsAudioChunk, TtsEvent};
 
     #[test]
     fn decodes_split_odd_byte_frames_without_misalignment() {
@@ -65,5 +72,25 @@ mod tests {
         let second = decode_linear16_le_bytes(&[0x12, 0xFF, 0xFF], &mut remainder);
         assert_eq!(second, vec![0x1234, -1]);
         assert_eq!(remainder, None);
+    }
+
+    #[test]
+    fn decodes_empty_chunk_preserving_remainder() {
+        let mut remainder = Some(0xAB);
+        let samples = decode_linear16_le_bytes(&[], &mut remainder);
+        assert!(samples.is_empty());
+        assert_eq!(remainder, Some(0xAB));
+    }
+
+    #[test]
+    fn tts_event_wraps_audio_and_flushed() {
+        let chunk = TtsAudioChunk {
+            samples: vec![10, -20],
+            sample_rate: 24_000,
+            channels: 1,
+        };
+        let audio = TtsEvent::Audio(chunk.clone());
+        assert_eq!(audio, TtsEvent::Audio(chunk));
+        assert_ne!(audio, TtsEvent::Flushed);
     }
 }

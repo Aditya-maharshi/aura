@@ -1,16 +1,33 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ConnectionState,
   Participant,
+  RemoteParticipant,
   RemoteTrack,
   RemoteTrackPublication,
   Room,
   RoomEvent,
   Track,
 } from "livekit-client";
-import type { Room as RoomSummary } from "@/lib/api";
+import {
+  ApiError,
+  getSessionTranscript,
+  listRoomSessions,
+  Room as RoomSummary,
+  startAgent,
+  stopAgent,
+} from "@/lib/api";
+import {
+  applyTranscriptFinal,
+  applyTranscriptPartial,
+  createInitialTranscriptState,
+  hydrateTranscript,
+  refreshSpeakerNames,
+  TranscriptState,
+} from "@/lib/transcript";
+import { LiveTranscript } from "./LiveTranscript";
 import { AiState, ConnectionStatus, StatusBar } from "./StatusBar";
 
 interface VoiceRoomProps {
@@ -18,6 +35,7 @@ interface VoiceRoomProps {
   livekitUrl: string;
   token: string;
   onLeave: () => void;
+  onSessionEnded: (sessionId: string) => void;
 }
 
 interface ParticipantView {
@@ -66,10 +84,16 @@ export function VoiceRoom({
   livekitUrl,
   token,
   onLeave,
+  onSessionEnded,
 }: VoiceRoomProps) {
   const lkRoomRef = useRef<Room | null>(null);
   const audioContainerRef = useRef<HTMLDivElement | null>(null);
   const seqRef = useRef(0);
+  const speakerNamesRef = useRef<Map<string, string>>(new Map());
+  const auraWasPresentRef = useRef(false);
+  const stoppingAuraRef = useRef(false);
+  const agentAbortRef = useRef<AbortController | null>(null);
+  const transcriptAbortRef = useRef<AbortController | null>(null);
 
   const [connection, setConnection] = useState<ConnectionStatus>("connecting");
   const [micEnabled, setMicEnabled] = useState(false);
@@ -81,16 +105,174 @@ export function VoiceRoom({
   const [askBusy, setAskBusy] = useState(false);
   const [muteAuraBusy, setMuteAuraBusy] = useState(false);
 
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [agentBusy, setAgentBusy] = useState(false);
+  const [agentError, setAgentError] = useState<string | null>(null);
+  const [staleConflict, setStaleConflict] = useState(false);
+  const [auraPresent, setAuraPresent] = useState(false);
+  const [auraStoppedNotice, setAuraStoppedNotice] = useState(false);
+  const [stopAuraBusy, setStopAuraBusy] = useState(false);
+  const [recoverBusy, setRecoverBusy] = useState(false);
+
+  const [transcript, setTranscript] = useState<TranscriptState>(() =>
+    createInitialTranscriptState(),
+  );
+  const [transcriptLoading, setTranscriptLoading] = useState(false);
+  const [transcriptError, setTranscriptError] = useState<string | null>(null);
+
+  const hydrateFromServer = useCallback(async (targetSessionId: string) => {
+    transcriptAbortRef.current?.abort();
+    const controller = new AbortController();
+    transcriptAbortRef.current = controller;
+
+    setTranscriptLoading(true);
+    setTranscriptError(null);
+    try {
+      const turns = await getSessionTranscript(
+        targetSessionId,
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      setTranscript((prev) =>
+        hydrateTranscript(prev, turns, speakerNamesRef.current),
+      );
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setTranscriptError(
+        err instanceof Error ? err.message : "Failed to load room transcript.",
+      );
+    } finally {
+      if (!controller.signal.aborted) {
+        setTranscriptLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    const activeSessionId = sessionId;
+    transcriptAbortRef.current?.abort();
+    const controller = new AbortController();
+    transcriptAbortRef.current = controller;
+    let active = true;
+
+    async function hydrateInitial() {
+      try {
+        const turns = await getSessionTranscript(
+          activeSessionId,
+          controller.signal,
+        );
+        if (!active || controller.signal.aborted) return;
+        setTranscript((prev) =>
+          hydrateTranscript(prev, turns, speakerNamesRef.current),
+        );
+        setTranscriptError(null);
+      } catch (err) {
+        if (!active || controller.signal.aborted) return;
+        setTranscriptError(
+          err instanceof Error
+            ? err.message
+            : "Failed to load room transcript.",
+        );
+      } finally {
+        if (active && !controller.signal.aborted) {
+          setTranscriptLoading(false);
+        }
+      }
+    }
+
+    void hydrateInitial();
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [sessionId]);
+
+  const ensureAgentStarted = useCallback(async () => {
+    agentAbortRef.current?.abort();
+    const controller = new AbortController();
+    agentAbortRef.current = controller;
+
+    setAgentBusy(true);
+    setAgentError(null);
+    setStaleConflict(false);
+    setAuraStoppedNotice(false);
+
+    try {
+      const res = await startAgent(room.id, controller.signal);
+      if (controller.signal.aborted) return;
+      setSessionId(res.session_id);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+
+      if (
+        err instanceof ApiError &&
+        (err.status === 409 || err.code === "already_running")
+      ) {
+        try {
+          const sessions = await listRoomSessions(room.id, controller.signal);
+          if (controller.signal.aborted) return;
+          const active = sessions.find((s) => s.ended_at === null);
+          if (active) {
+            setSessionId(active.id);
+            setStaleConflict(true);
+          } else {
+            setAgentError(
+              "AURA session conflict occurred, but no active session was found.",
+            );
+          }
+        } catch (lookupErr) {
+          if (controller.signal.aborted) return;
+          setAgentError(
+            lookupErr instanceof Error
+              ? lookupErr.message
+              : "Failed to resolve active AURA session.",
+          );
+        }
+      } else {
+        setAgentError(
+          err instanceof ApiError && err.status === 503
+            ? "AURA worker is currently unavailable. Room audio still works — you can retry connecting AURA."
+            : err instanceof Error
+              ? err.message
+              : "Could not start AURA for this room.",
+        );
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setAgentBusy(false);
+      }
+    }
+  }, [room.id]);
+
   useEffect(() => {
     const lkRoom = new Room({
       adaptiveStream: true,
       dynacast: true,
     });
     lkRoomRef.current = lkRoom;
+    auraWasPresentRef.current = false;
+    stoppingAuraRef.current = false;
+    speakerNamesRef.current = new Map([["aura", "AURA"]]);
 
     const audioContainer = audioContainerRef.current;
 
     const syncParticipants = () => {
+      const allParticipants: Participant[] = [
+        lkRoom.localParticipant,
+        ...Array.from(lkRoom.remoteParticipants.values()),
+      ];
+
+      const names = speakerNamesRef.current;
+      names.set("aura", "AURA");
+      for (const p of allParticipants) {
+        if (p.identity === "aura") {
+          names.set("aura", "AURA");
+        } else if (p.name && p.name.trim().length > 0) {
+          names.set(p.identity, p.name);
+        }
+      }
+
       const next: ParticipantView[] = [
         toParticipantView(lkRoom.localParticipant, true),
         ...Array.from(lkRoom.remoteParticipants.values()).map((p) =>
@@ -98,6 +280,27 @@ export function VoiceRoom({
         ),
       ];
       setParticipants(next);
+
+      const isAuraInRoom = lkRoom.remoteParticipants.has("aura");
+      setAuraPresent(isAuraInRoom);
+      if (isAuraInRoom) {
+        auraWasPresentRef.current = true;
+        setAuraStoppedNotice(false);
+        setStaleConflict(false);
+      }
+
+      setTranscript((prev) => refreshSpeakerNames(prev, names));
+    };
+
+    const handleParticipantDisconnected = (participant: RemoteParticipant) => {
+      syncParticipants();
+      if (
+        participant.identity === "aura" &&
+        auraWasPresentRef.current &&
+        !stoppingAuraRef.current
+      ) {
+        setAuraStoppedNotice(true);
+      }
     };
 
     const handleTrackSubscribed = (
@@ -122,12 +325,17 @@ export function VoiceRoom({
         const decoded = new TextDecoder().decode(payload);
         const parsed: unknown = JSON.parse(decoded);
         if (typeof parsed !== "object" || parsed === null) return;
-        const msg = parsed as Partial<DataEnvelope<{ state?: unknown }>>;
+        const msg = parsed as Partial<DataEnvelope<Record<string, unknown>>>;
         if (
-          msg.type === "agent.state" &&
-          msg.payload &&
-          typeof msg.payload.state === "string"
+          msg.v !== 1 ||
+          typeof msg.type !== "string" ||
+          typeof msg.payload !== "object" ||
+          msg.payload === null
         ) {
+          return;
+        }
+
+        if (msg.type === "agent.state") {
           const s = msg.payload.state;
           if (
             s === "listening" ||
@@ -138,6 +346,60 @@ export function VoiceRoom({
             setAiState(s);
           } else if (s === "interrupted") {
             setAiState("listening");
+          }
+          return;
+        }
+
+        if (msg.type === "transcript.partial") {
+          const speakerId = msg.payload.speaker_id;
+          const text = msg.payload.text;
+          if (
+            typeof msg.seq === "number" &&
+            typeof speakerId === "string" &&
+            typeof text === "string"
+          ) {
+            setTranscript((prev) =>
+              applyTranscriptPartial(
+                prev,
+                {
+                  seq: msg.seq as number,
+                  speakerId,
+                  text,
+                  ts: typeof msg.ts === "string" ? msg.ts : undefined,
+                },
+                speakerNamesRef.current,
+              ),
+            );
+          }
+          return;
+        }
+
+        if (msg.type === "transcript.final") {
+          const turnId = msg.payload.turn_id;
+          const speakerId = msg.payload.speaker_id;
+          const text = msg.payload.text;
+          if (
+            typeof msg.seq === "number" &&
+            typeof turnId === "string" &&
+            typeof speakerId === "string" &&
+            typeof text === "string"
+          ) {
+            setTranscript((prev) =>
+              applyTranscriptFinal(
+                prev,
+                {
+                  turnId,
+                  speakerId,
+                  text,
+                  seq: msg.seq as number,
+                  ts:
+                    typeof msg.ts === "string"
+                      ? msg.ts
+                      : new Date().toISOString(),
+                },
+                speakerNamesRef.current,
+              ),
+            );
           }
         }
         // Ignore unknown message types cleanly per contract C4.
@@ -151,7 +413,10 @@ export function VoiceRoom({
       syncParticipants();
     });
     lkRoom.on(RoomEvent.ParticipantConnected, syncParticipants);
-    lkRoom.on(RoomEvent.ParticipantDisconnected, syncParticipants);
+    lkRoom.on(
+      RoomEvent.ParticipantDisconnected,
+      handleParticipantDisconnected,
+    );
     lkRoom.on(RoomEvent.ActiveSpeakersChanged, syncParticipants);
     lkRoom.on(RoomEvent.TrackSubscribed, handleTrackSubscribed);
     lkRoom.on(RoomEvent.TrackUnsubscribed, handleTrackUnsubscribed);
@@ -170,6 +435,9 @@ export function VoiceRoom({
         }
         setConnection("connected");
         syncParticipants();
+
+        void ensureAgentStarted();
+
         await lkRoom.localParticipant.setMicrophoneEnabled(true);
         if (!cancelled) {
           setMicEnabled(true);
@@ -190,6 +458,8 @@ export function VoiceRoom({
 
     return () => {
       cancelled = true;
+      agentAbortRef.current?.abort();
+      transcriptAbortRef.current?.abort();
       lkRoom.removeAllListeners();
       void lkRoom.disconnect();
       if (audioContainer) {
@@ -197,7 +467,7 @@ export function VoiceRoom({
       }
       lkRoomRef.current = null;
     };
-  }, [livekitUrl, token]);
+  }, [ensureAgentStarted, livekitUrl, token]);
 
   const nextSeq = () => {
     seqRef.current += 1;
@@ -275,6 +545,75 @@ export function VoiceRoom({
     }
   };
 
+  const resolveLatestSessionId = useCallback(async (): Promise<
+    string | null
+  > => {
+    if (sessionId) return sessionId;
+    try {
+      const sessions = await listRoomSessions(room.id);
+      return sessions[0]?.id ?? null;
+    } catch {
+      return null;
+    }
+  }, [room.id, sessionId]);
+
+  const handleStopAura = async () => {
+    if (stopAuraBusy) return;
+    setStopAuraBusy(true);
+    stoppingAuraRef.current = true;
+    setError(null);
+
+    try {
+      await stopAgent(room.id);
+      const targetSessionId = await resolveLatestSessionId();
+      await lkRoomRef.current?.disconnect();
+      if (targetSessionId) {
+        onSessionEnded(targetSessionId);
+      } else {
+        onLeave();
+      }
+    } catch (err) {
+      stoppingAuraRef.current = false;
+      setError(
+        err instanceof Error ? err.message : "Could not stop AURA session.",
+      );
+    } finally {
+      setStopAuraBusy(false);
+    }
+  };
+
+  const handleRecoverStaleSession = async () => {
+    if (recoverBusy) return;
+    setRecoverBusy(true);
+    setAgentError(null);
+    try {
+      await stopAgent(room.id);
+      setSessionId(null);
+      setStaleConflict(false);
+      await ensureAgentStarted();
+    } catch (err) {
+      setAgentError(
+        err instanceof Error
+          ? err.message
+          : "Could not recover stale AURA session.",
+      );
+    } finally {
+      setRecoverBusy(false);
+    }
+  };
+
+  const handleViewSummaryAfterAuraStop = async () => {
+    const targetSessionId = await resolveLatestSessionId();
+    await lkRoomRef.current?.disconnect();
+    if (targetSessionId) {
+      onSessionEnded(targetSessionId);
+    } else {
+      onLeave();
+    }
+  };
+
+  const showStaleBanner = staleConflict && !auraPresent && !auraStoppedNotice;
+
   return (
     <div className="mx-auto flex min-h-screen max-w-3xl flex-col gap-6 px-4 py-8">
       <header className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -289,16 +628,31 @@ export function VoiceRoom({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onLeave}
-          className="rounded-lg border border-white/15 bg-[#151A24] px-4 py-2 text-sm text-[#F5F7FA] hover:border-white/30"
-        >
-          Leave room
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onLeave}
+            disabled={stopAuraBusy}
+            className="rounded-lg border border-white/15 bg-[#151A24] px-4 py-2 text-sm text-[#F5F7FA] hover:border-white/30 disabled:opacity-50"
+          >
+            Leave room
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleStopAura()}
+            disabled={stopAuraBusy}
+            className="rounded-lg border border-[#9878FF]/55 bg-[#9878FF]/15 px-4 py-2 text-sm font-medium text-[#F5F7FA] hover:bg-[#9878FF]/25 disabled:opacity-50"
+          >
+            {stopAuraBusy ? "Stopping AURA..." : "Stop AURA"}
+          </button>
+        </div>
       </header>
 
-      <StatusBar connection={connection} micEnabled={micEnabled} aiState={aiState} />
+      <StatusBar
+        connection={connection}
+        micEnabled={micEnabled}
+        aiState={aiState}
+      />
 
       {error && (
         <div
@@ -309,12 +663,67 @@ export function VoiceRoom({
         </div>
       )}
 
+      {agentError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-100"
+        >
+          <span>{agentError}</span>
+          <button
+            type="button"
+            onClick={() => void ensureAgentStarted()}
+            disabled={agentBusy}
+            className="rounded-lg bg-[#9878FF] px-3.5 py-1.5 text-xs font-medium text-[#090B10] disabled:opacity-50"
+          >
+            {agentBusy ? "Connecting AURA..." : "Retry AURA"}
+          </button>
+        </div>
+      )}
+
+      {showStaleBanner && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#9878FF]/45 bg-[#9878FF]/10 px-4 py-3 text-sm text-[#F5F7FA]"
+        >
+          <span>
+            An active AURA session already exists for this room, but AURA is not
+            currently connected.
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleRecoverStaleSession()}
+            disabled={recoverBusy}
+            className="rounded-lg bg-[#9878FF] px-3.5 py-1.5 text-xs font-medium text-[#090B10] disabled:opacity-50"
+          >
+            {recoverBusy ? "Recovering..." : "Recover / Stop stale session"}
+          </button>
+        </div>
+      )}
+
+      {auraStoppedNotice && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#46C9F5]/45 bg-[#46C9F5]/10 px-4 py-3 text-sm text-[#F5F7FA]"
+        >
+          <span>AURA stopped for this room.</span>
+          <button
+            type="button"
+            onClick={() => void handleViewSummaryAfterAuraStop()}
+            className="rounded-lg bg-[#46C9F5] px-3.5 py-1.5 text-xs font-medium text-[#090B10]"
+          >
+            View summary
+          </button>
+        </div>
+      )}
+
       <section className="rounded-2xl border border-white/10 bg-[#151A24] p-5">
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-sm font-medium text-[#F5F7FA]/85">
             Participants ({participants.length})
           </h2>
-          <span className="text-xs text-[#F5F7FA]/55">Up to 3 humans + AURA</span>
+          <span className="text-xs text-[#F5F7FA]/55">
+            {agentBusy ? "Starting AURA..." : "Up to 3 humans + AURA"}
+          </span>
         </div>
 
         {participants.length === 0 ? (
@@ -357,6 +766,15 @@ export function VoiceRoom({
         )}
       </section>
 
+      <LiveTranscript
+        transcript={transcript}
+        loading={transcriptLoading}
+        error={transcriptError}
+        onRetryHydrate={
+          sessionId ? () => void hydrateFromServer(sessionId) : undefined
+        }
+      />
+
       <div className="flex flex-wrap items-center gap-3">
         <button
           type="button"
@@ -368,7 +786,11 @@ export function VoiceRoom({
               : "border border-white/15 bg-[#151A24] text-[#F5F7FA]"
           }`}
         >
-          {micBusy ? "Updating..." : micEnabled ? "Mute microphone" : "Unmute microphone"}
+          {micBusy
+            ? "Updating..."
+            : micEnabled
+              ? "Mute microphone"
+              : "Unmute microphone"}
         </button>
 
         <button
@@ -391,7 +813,11 @@ export function VoiceRoom({
               : "border-[#9878FF]/45 bg-[#151A24] text-[#F5F7FA] hover:border-[#9878FF]"
           }`}
         >
-          {muteAuraBusy ? "Updating..." : auraMuted ? "Unmute AURA" : "Mute AURA"}
+          {muteAuraBusy
+            ? "Updating..."
+            : auraMuted
+              ? "Unmute AURA"
+              : "Mute AURA"}
         </button>
       </div>
 

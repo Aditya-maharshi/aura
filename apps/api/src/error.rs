@@ -72,6 +72,19 @@ impl From<CoreError> for ApiError {
                 "consent_required",
                 "Consent is required before joining the voice room.",
             ),
+            CoreError::AlreadyRunning => Self::new(
+                StatusCode::CONFLICT,
+                "already_running",
+                "AURA is already active in this room.",
+            ),
+            CoreError::ServiceUnavailable(detail) => {
+                error!(error = %detail, "downstream agent service unavailable");
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "agent_unavailable",
+                    "Voice agent is currently unavailable.",
+                )
+            }
             CoreError::Database(detail) | CoreError::Crypto(detail) => {
                 error!(error = %detail, "internal server error");
                 Self::new(
@@ -127,5 +140,14 @@ mod tests {
         let consent: ApiError = CoreError::ConsentRequired.into();
         assert_eq!(consent.status, StatusCode::BAD_REQUEST);
         assert_eq!(consent.code, "consent_required");
+
+        let already_running: ApiError = CoreError::AlreadyRunning.into();
+        assert_eq!(already_running.status, StatusCode::CONFLICT);
+        assert_eq!(already_running.code, "already_running");
+
+        let unavailable: ApiError =
+            CoreError::ServiceUnavailable("worker unreachable".to_string()).into();
+        assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unavailable.code, "agent_unavailable");
     }
 }

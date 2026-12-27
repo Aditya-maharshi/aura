@@ -19,6 +19,49 @@ export interface TokenResponse {
   token: string;
 }
 
+export type SummaryStatus = "pending" | "ready" | "failed";
+
+export interface ActionItem {
+  owner: string | null;
+  task: string;
+}
+
+export interface SummaryContent {
+  summary: string;
+  topics: string[];
+  decisions: string[];
+  action_items: ActionItem[];
+}
+
+export interface SessionSummary {
+  session_id: string;
+  status: SummaryStatus;
+  content: SummaryContent | null;
+}
+
+export interface Turn {
+  id: string;
+  session_id: string;
+  seq: number;
+  speaker_id: string | null;
+  speaker_name: string;
+  text: string;
+  started_at: string;
+  interrupted: boolean;
+}
+
+export interface RoomSessionInfo {
+  id: string;
+  room_id: string;
+  started_at: string;
+  ended_at: string | null;
+  summary_status: SummaryStatus | null;
+}
+
+export interface StartAgentResponse {
+  session_id: string;
+}
+
 export interface ApiErrorPayload {
   error: {
     code: string;
@@ -122,5 +165,65 @@ export function issueRoomToken(
   return apiRequest<TokenResponse>(`/rooms/${roomId}/token`, {
     method: "POST",
     body: JSON.stringify({ consent }),
+  });
+}
+
+export function startAgent(
+  roomId: string,
+  signal?: AbortSignal,
+): Promise<StartAgentResponse> {
+  return apiRequest<StartAgentResponse>(`/rooms/${roomId}/agent/start`, {
+    method: "POST",
+    signal,
+  });
+}
+
+export function stopAgent(
+  roomId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  return apiRequest<void>(`/rooms/${roomId}/agent/stop`, {
+    method: "POST",
+    signal,
+  });
+}
+
+export function listRoomSessions(
+  roomId: string,
+  signal?: AbortSignal,
+): Promise<RoomSessionInfo[]> {
+  return apiRequest<RoomSessionInfo[]>(`/rooms/${roomId}/sessions`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export function getSessionTranscript(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<Turn[]> {
+  return apiRequest<Turn[]>(`/sessions/${sessionId}/transcript`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export function getSessionSummary(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionSummary> {
+  return apiRequest<SessionSummary>(`/sessions/${sessionId}/summary`, {
+    method: "GET",
+    signal,
+  });
+}
+
+export function retrySessionSummary(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionSummary> {
+  return apiRequest<SessionSummary>(`/sessions/${sessionId}/summary/retry`, {
+    method: "POST",
+    signal,
   });
 }

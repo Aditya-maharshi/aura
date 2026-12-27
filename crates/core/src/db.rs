@@ -1,4 +1,8 @@
-use crate::{CoreError, Room, User};
+use crate::{
+    CoreError, Room, RoomSessionInfo, Session, SessionSummary, SummaryContent, SummaryStatus, Turn,
+    User,
+};
+use chrono::{DateTime, Utc};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 use std::time::Duration;
@@ -334,9 +338,387 @@ pub async fn record_consent(pool: &PgPool, room_id: Uuid, user_id: Uuid) -> Resu
     Ok(())
 }
 
+fn map_create_live_session_error(err: sqlx::Error) -> CoreError {
+    if let sqlx::Error::Database(db_err) = &err {
+        match db_err.code().as_deref() {
+            Some("23505") => return CoreError::AlreadyRunning,
+            Some("23503") => return CoreError::NotFound,
+            _ => {}
+        }
+    }
+    CoreError::Database(format!("create_live_session failed: {err}"))
+}
+
+fn session_from_row(row: &sqlx::postgres::PgRow) -> Session {
+    Session {
+        id: row.get("id"),
+        room_id: row.get("room_id"),
+        started_at: row.get("started_at"),
+        ended_at: row.get("ended_at"),
+    }
+}
+
+fn decode_summary_content(
+    raw: Option<serde_json::Value>,
+) -> Result<Option<SummaryContent>, CoreError> {
+    raw.map(|value| {
+        serde_json::from_value::<SummaryContent>(value)
+            .map_err(|err| CoreError::Database(format!("invalid summary content JSON: {err}")))
+    })
+    .transpose()
+}
+
+/// Creates a live session for `room_id`. Maps Postgres `23505` on `one_live_session`
+/// to `CoreError::AlreadyRunning`.
+pub async fn create_live_session(pool: &PgPool, room_id: Uuid) -> Result<Session, CoreError> {
+    let row = sqlx::query(
+        r#"
+        INSERT INTO sessions (room_id)
+        VALUES ($1)
+        RETURNING id, room_id, started_at, ended_at
+        "#,
+    )
+    .bind(room_id)
+    .fetch_one(pool)
+    .await
+    .map_err(map_create_live_session_error)?;
+
+    Ok(session_from_row(&row))
+}
+
+/// Finds the currently active (`ended_at IS NULL`) session for a room.
+pub async fn find_live_session_for_room(
+    pool: &PgPool,
+    room_id: Uuid,
+) -> Result<Option<Session>, CoreError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, room_id, started_at, ended_at
+        FROM sessions
+        WHERE room_id = $1 AND ended_at IS NULL
+        "#,
+    )
+    .bind(room_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| CoreError::Database(format!("find_live_session_for_room failed: {err}")))?;
+
+    Ok(row.as_ref().map(session_from_row))
+}
+
+/// Finds a session by its ID.
+pub async fn find_session_by_id(
+    pool: &PgPool,
+    session_id: Uuid,
+) -> Result<Option<Session>, CoreError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, room_id, started_at, ended_at
+        FROM sessions
+        WHERE id = $1
+        "#,
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| CoreError::Database(format!("find_session_by_id failed: {err}")))?;
+
+    Ok(row.as_ref().map(session_from_row))
+}
+
+/// Lists sessions for a room, newest first, including each session's summary status.
+pub async fn list_sessions_for_room(
+    pool: &PgPool,
+    room_id: Uuid,
+) -> Result<Vec<RoomSessionInfo>, CoreError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT s.id, s.room_id, s.started_at, s.ended_at, sum.status AS summary_status
+        FROM sessions s
+        LEFT JOIN summaries sum ON sum.session_id = s.id
+        WHERE s.room_id = $1
+        ORDER BY s.started_at DESC
+        "#,
+    )
+    .bind(room_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|err| CoreError::Database(format!("list_sessions_for_room failed: {err}")))?;
+
+    let mut sessions = Vec::with_capacity(rows.len());
+    for row in rows {
+        let raw_status: Option<String> = row.get("summary_status");
+        let summary_status = raw_status
+            .map(|status| status.parse::<SummaryStatus>())
+            .transpose()?;
+        sessions.push(RoomSessionInfo {
+            id: row.get("id"),
+            room_id: row.get("room_id"),
+            started_at: row.get("started_at"),
+            ended_at: row.get("ended_at"),
+            summary_status,
+        });
+    }
+    Ok(sessions)
+}
+
+/// Marks a session as ended if not already ended (idempotent).
+pub async fn end_session(pool: &PgPool, session_id: Uuid) -> Result<Option<Session>, CoreError> {
+    let row = sqlx::query(
+        r#"
+        UPDATE sessions
+        SET ended_at = COALESCE(ended_at, now())
+        WHERE id = $1
+        RETURNING id, room_id, started_at, ended_at
+        "#,
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| CoreError::Database(format!("end_session failed: {err}")))?;
+
+    Ok(row.as_ref().map(session_from_row))
+}
+
+/// Inserts a finalized turn idempotently (`ON CONFLICT (session_id, seq) DO NOTHING`).
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_turn(
+    pool: &PgPool,
+    id: Uuid,
+    session_id: Uuid,
+    seq: i64,
+    speaker_id: Option<Uuid>,
+    text: &str,
+    started_at: DateTime<Utc>,
+    interrupted: bool,
+) -> Result<(), CoreError> {
+    sqlx::query(
+        r#"
+        INSERT INTO turns (id, session_id, seq, speaker_id, text, started_at, interrupted)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (session_id, seq) DO NOTHING
+        "#,
+    )
+    .bind(id)
+    .bind(session_id)
+    .bind(seq)
+    .bind(speaker_id)
+    .bind(text)
+    .bind(started_at)
+    .bind(interrupted)
+    .execute(pool)
+    .await
+    .map_err(|err| CoreError::Database(format!("insert_turn failed: {err}")))?;
+
+    Ok(())
+}
+
+/// Lists all saved turns for a session in ascending `seq` order.
+pub async fn list_turns_for_session(
+    pool: &PgPool,
+    session_id: Uuid,
+) -> Result<Vec<Turn>, CoreError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+            t.id,
+            t.session_id,
+            t.seq,
+            t.speaker_id,
+            COALESCE(u.display_name, 'AURA') AS speaker_name,
+            t.text,
+            t.started_at,
+            t.interrupted
+        FROM turns t
+        LEFT JOIN users u ON u.id = t.speaker_id
+        WHERE t.session_id = $1
+        ORDER BY t.seq ASC
+        "#,
+    )
+    .bind(session_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|err| CoreError::Database(format!("list_turns_for_session failed: {err}")))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| Turn {
+            id: row.get("id"),
+            session_id: row.get("session_id"),
+            seq: row.get("seq"),
+            speaker_id: row.get("speaker_id"),
+            speaker_name: row.get("speaker_name"),
+            text: row.get("text"),
+            started_at: row.get("started_at"),
+            interrupted: row.get("interrupted"),
+        })
+        .collect())
+}
+
+/// Inserts a `pending` summary row if none exists yet. Returns `true` only when newly inserted
+/// so concurrent callers never spawn duplicate summary tasks.
+pub async fn upsert_summary_pending(pool: &PgPool, session_id: Uuid) -> Result<bool, CoreError> {
+    let row = sqlx::query(
+        r#"
+        INSERT INTO summaries (session_id, status, content)
+        VALUES ($1, 'pending', NULL)
+        ON CONFLICT (session_id) DO NOTHING
+        RETURNING session_id
+        "#,
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| CoreError::Database(format!("upsert_summary_pending failed: {err}")))?;
+
+    Ok(row.is_some())
+}
+
+/// Transitions a `failed` summary back to `pending`. Returns `true` only if transitioned.
+pub async fn requeue_failed_summary(pool: &PgPool, session_id: Uuid) -> Result<bool, CoreError> {
+    let row = sqlx::query(
+        r#"
+        UPDATE summaries
+        SET status = 'pending', content = NULL
+        WHERE session_id = $1 AND status = 'failed'
+        RETURNING session_id
+        "#,
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| CoreError::Database(format!("requeue_failed_summary failed: {err}")))?;
+
+    Ok(row.is_some())
+}
+
+/// Persists a completed structured summary (`status = 'ready'`).
+pub async fn set_summary_ready(
+    pool: &PgPool,
+    session_id: Uuid,
+    content: &SummaryContent,
+) -> Result<(), CoreError> {
+    let content_json = serde_json::to_value(content)
+        .map_err(|err| CoreError::Database(format!("serialize summary content failed: {err}")))?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO summaries (session_id, status, content)
+        VALUES ($1, 'ready', $2)
+        ON CONFLICT (session_id) DO UPDATE
+        SET status = 'ready', content = EXCLUDED.content
+        "#,
+    )
+    .bind(session_id)
+    .bind(content_json)
+    .execute(pool)
+    .await
+    .map_err(|err| CoreError::Database(format!("set_summary_ready failed: {err}")))?;
+
+    Ok(())
+}
+
+/// Marks summary generation as failed (`status = 'failed'`).
+pub async fn set_summary_failed(pool: &PgPool, session_id: Uuid) -> Result<(), CoreError> {
+    sqlx::query(
+        r#"
+        INSERT INTO summaries (session_id, status, content)
+        VALUES ($1, 'failed', NULL)
+        ON CONFLICT (session_id) DO UPDATE
+        SET status = 'failed', content = NULL
+        "#,
+    )
+    .bind(session_id)
+    .execute(pool)
+    .await
+    .map_err(|err| CoreError::Database(format!("set_summary_failed failed: {err}")))?;
+
+    Ok(())
+}
+
+/// Fetches the summary record for a session if one exists.
+pub async fn find_summary_for_session(
+    pool: &PgPool,
+    session_id: Uuid,
+) -> Result<Option<SessionSummary>, CoreError> {
+    let row = sqlx::query(
+        r#"
+        SELECT session_id, status, content
+        FROM summaries
+        WHERE session_id = $1
+        "#,
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| CoreError::Database(format!("find_summary_for_session failed: {err}")))?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    let raw_status: String = row.get("status");
+    let status = raw_status.parse::<SummaryStatus>()?;
+    let raw_content: Option<serde_json::Value> = row.get("content");
+    let content = decode_summary_content(raw_content)?;
+
+    Ok(Some(SessionSummary {
+        session_id: row.get("session_id"),
+        status,
+        content,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{generate_invite_code, normalize_invite_code, validate_room_name};
+    use super::{
+        decode_summary_content, generate_invite_code, map_create_live_session_error,
+        normalize_invite_code, validate_room_name,
+    };
+    use crate::CoreError;
+    use sqlx::error::DatabaseError;
+    use std::borrow::Cow;
+    use std::error::Error;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct FakePgError {
+        code: String,
+    }
+
+    impl fmt::Display for FakePgError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "fake pg error {}", self.code)
+        }
+    }
+
+    impl Error for FakePgError {}
+
+    impl DatabaseError for FakePgError {
+        fn message(&self) -> &str {
+            "fake error"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(&self.code))
+        }
+
+        fn as_error(&self) -> &(dyn Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
 
     #[test]
     fn validates_room_names() {
@@ -360,5 +742,56 @@ mod tests {
             "AB12CD34"
         );
         assert!(normalize_invite_code("   ").is_err());
+    }
+
+    #[test]
+    fn maps_create_live_session_constraint_errors() {
+        let unique_err = sqlx::Error::Database(Box::new(FakePgError {
+            code: "23505".to_string(),
+        }));
+        assert!(matches!(
+            map_create_live_session_error(unique_err),
+            CoreError::AlreadyRunning
+        ));
+
+        let fk_err = sqlx::Error::Database(Box::new(FakePgError {
+            code: "23503".to_string(),
+        }));
+        assert!(matches!(
+            map_create_live_session_error(fk_err),
+            CoreError::NotFound
+        ));
+
+        let other_err = sqlx::Error::Database(Box::new(FakePgError {
+            code: "42P01".to_string(),
+        }));
+        assert!(matches!(
+            map_create_live_session_error(other_err),
+            CoreError::Database(_)
+        ));
+    }
+
+    #[test]
+    fn decodes_summary_content_from_jsonb_value() {
+        assert_eq!(decode_summary_content(None).expect("none"), None);
+
+        let valid = serde_json::json!({
+            "summary": "Discussed launch.",
+            "topics": ["Launch"],
+            "decisions": ["Ship Friday"],
+            "action_items": ["Update docs"]
+        });
+        let decoded = decode_summary_content(Some(valid))
+            .expect("valid")
+            .expect("some");
+        assert_eq!(decoded.summary, "Discussed launch.");
+        assert_eq!(decoded.action_items[0].owner, None);
+        assert_eq!(decoded.action_items[0].task, "Update docs");
+
+        let invalid = serde_json::json!({ "topics": ["Missing summary field"] });
+        assert!(matches!(
+            decode_summary_content(Some(invalid)),
+            Err(CoreError::Database(_))
+        ));
     }
 }

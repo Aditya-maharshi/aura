@@ -8,10 +8,12 @@ use crate::pipeline::{
     MAX_HISTORY_TURNS,
 };
 use anyhow::Context;
+use aura_core::db;
 use aura_providers::deepgram_flux::{start_flux_stream, DeepgramFluxConfig};
 use aura_providers::deepgram_tts::DEFAULT_TTS_SAMPLE_RATE;
 use aura_providers::llm::{ChatMessage, ChatRole};
 use aura_providers::stt::{AudioChunk, SttEvent, SttStreamHandle};
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use livekit::options::TrackPublishOptions;
 use livekit::prelude::*;
@@ -20,6 +22,7 @@ use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit_api::access_token::{AccessToken, VideoGrants};
 use serde::Serialize;
+use sqlx::PgPool;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -33,9 +36,15 @@ pub const INPUT_CHANNELS: u32 = 1;
 const OUTPUT_QUEUE_SIZE_MS: u32 = 100;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
+const DB_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const TOKEN_TTL: Duration = Duration::from_secs(3600);
 const INTERNAL_QUEUE_CAP: usize = 128;
 const PIPELINE_QUEUE_CAP: usize = 64;
+
+struct SessionContext {
+    pool: PgPool,
+    session_id: Uuid,
+}
 
 struct SpeakerTrack {
     participant_id: String,
@@ -61,7 +70,7 @@ struct RoomState {
     history: VecDeque<ChatMessage>,
     seq: u64,
     muted: bool,
-    speaking_participants: HashMap<String, Instant>,
+    speaking_participants: HashMap<String, (Instant, DateTime<Utc>)>,
     pending_turns: Vec<PendingTurn>,
     pending_ask: bool,
     next_reply_id: u64,
@@ -176,6 +185,65 @@ async fn publish_state(room: &Room, state: &mut RoomState, agent: AgentState) {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn persist_turn(
+    session_ctx: Option<&SessionContext>,
+    turn_id: Uuid,
+    seq: u64,
+    speaker_id: Option<Uuid>,
+    text: &str,
+    started_at: DateTime<Utc>,
+    interrupted: bool,
+) {
+    let Some(ctx) = session_ctx else {
+        return;
+    };
+
+    let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
+    match tokio::time::timeout(
+        DB_WRITE_TIMEOUT,
+        db::insert_turn(
+            &ctx.pool,
+            turn_id,
+            ctx.session_id,
+            seq_i64,
+            speaker_id,
+            text,
+            started_at,
+            interrupted,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(())) => {
+            debug!(
+                session_id = %ctx.session_id,
+                turn_id = %turn_id,
+                seq,
+                interrupted,
+                "persisted transcript turn"
+            );
+        }
+        Ok(Err(err)) => {
+            warn!(
+                session_id = %ctx.session_id,
+                turn_id = %turn_id,
+                seq,
+                error = %err,
+                "failed to persist transcript turn"
+            );
+        }
+        Err(_) => {
+            warn!(
+                session_id = %ctx.session_id,
+                turn_id = %turn_id,
+                seq,
+                "timed out persisting transcript turn"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_reply(
     state: &mut RoomState,
     config: &Config,
@@ -262,16 +330,42 @@ fn flush_pending_turns(
 }
 
 pub async fn run_room_spike(config: &Config, shutdown: CancellationToken) -> anyhow::Result<()> {
+    run_room_inner(config, &config.spike_room, None, shutdown).await
+}
+
+/// Runs a voice session for a specific room and session (Contract C2/C3/C4).
+pub async fn run_room_session(
+    config: &Config,
+    pool: Option<PgPool>,
+    room_id: Uuid,
+    session_id: Uuid,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    let room_name = room_id.to_string();
+    let session_ctx = pool.map(|p| SessionContext {
+        pool: p,
+        session_id,
+    });
+    run_room_inner(config, &room_name, session_ctx.as_ref(), shutdown).await
+}
+
+async fn run_room_inner(
+    config: &Config,
+    room_name: &str,
+    session_ctx: Option<&SessionContext>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
     let token = mint_agent_token(
         &config.livekit_api_key,
         &config.livekit_api_secret,
-        &config.spike_room,
+        room_name,
     )?;
 
     info!(
         url = %config.livekit_url,
-        room = %config.spike_room,
+        room = %room_name,
         identity = AGENT_IDENTITY,
+        persisting_turns = session_ctx.is_some(),
         "connecting to LiveKit room"
     );
 
@@ -367,6 +461,7 @@ pub async fn run_room_spike(config: &Config, shutdown: CancellationToken) -> any
                         dispatch,
                         &mut state,
                         config,
+                        session_ctx,
                         &output_source,
                         &pipeline_tx,
                         &shutdown,
@@ -375,7 +470,7 @@ pub async fn run_room_spike(config: &Config, shutdown: CancellationToken) -> any
             },
             pipe = pipeline_rx.recv() => {
                 if let Some(event) = pipe {
-                    handle_pipeline_event(&room, event, &mut state).await;
+                    handle_pipeline_event(&room, event, &mut state, session_ctx).await;
                 }
             },
         }
@@ -551,11 +646,13 @@ async fn handle_room_event(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_stt_event(
     room: &Room,
     dispatch: SttDispatch,
     state: &mut RoomState,
     config: &Config,
+    session_ctx: Option<&SessionContext>,
     output_source: &NativeAudioSource,
     pipeline_tx: &mpsc::Sender<PipelineEvent>,
     shutdown: &CancellationToken,
@@ -572,7 +669,7 @@ async fn handle_stt_event(
             state
                 .speaking_participants
                 .entry(participant_id.clone())
-                .or_insert(at);
+                .or_insert_with(|| (at, Utc::now()));
 
             if state.cancel_active_reply(output_source) {
                 info!(participant_id = %participant_id, "barge-in detected; cancelling active reply");
@@ -594,10 +691,10 @@ async fn handle_stt_event(
             publish_envelope(room, &env, false).await;
         }
         SttEvent::TurnEnded { text } => {
-            let started_at = state
+            let (started_at, started_at_utc) = state
                 .speaking_participants
                 .remove(&participant_id)
-                .unwrap_or(at);
+                .unwrap_or_else(|| (at, Utc::now()));
             let trimmed = text.trim().to_string();
             if trimmed.is_empty() {
                 flush_pending_turns(state, config, output_source, pipeline_tx, shutdown);
@@ -619,10 +716,23 @@ async fn handle_stt_event(
                 "STT turn transcript"
             );
 
-            let turn_id = Uuid::new_v4().to_string();
+            let turn_uuid = Uuid::new_v4();
+            let turn_id = turn_uuid.to_string();
             let seq = state.next_seq();
             let env = transcript_final(seq, turn_id, participant_id.clone(), trimmed.clone());
             publish_envelope(room, &env, true).await;
+
+            let speaker_uuid = Uuid::parse_str(&participant_id).ok();
+            persist_turn(
+                session_ctx,
+                turn_uuid,
+                seq,
+                speaker_uuid,
+                &trimmed,
+                started_at_utc,
+                false,
+            )
+            .await;
 
             state.pending_turns.push(PendingTurn {
                 started_at,
@@ -636,7 +746,12 @@ async fn handle_stt_event(
     }
 }
 
-async fn handle_pipeline_event(room: &Room, event: PipelineEvent, state: &mut RoomState) {
+async fn handle_pipeline_event(
+    room: &Room,
+    event: PipelineEvent,
+    state: &mut RoomState,
+    session_ctx: Option<&SessionContext>,
+) {
     match event {
         PipelineEvent::State {
             reply_id,
@@ -665,17 +780,31 @@ async fn handle_pipeline_event(room: &Room, event: PipelineEvent, state: &mut Ro
             }
             state.active_reply = None;
 
-            if !cancelled && !failed && !text.is_empty() {
-                append_bounded_history(
-                    &mut state.history,
-                    ChatRole::Model,
-                    text.clone(),
-                    MAX_HISTORY_TURNS,
-                );
-                let turn_id = Uuid::new_v4().to_string();
+            if !failed && !text.is_empty() {
+                if !cancelled {
+                    append_bounded_history(
+                        &mut state.history,
+                        ChatRole::Model,
+                        text.clone(),
+                        MAX_HISTORY_TURNS,
+                    );
+                }
+                let turn_uuid = Uuid::new_v4();
+                let turn_id = turn_uuid.to_string();
                 let seq = state.next_seq();
-                let env = transcript_final(seq, turn_id, AGENT_IDENTITY, text);
+                let env = transcript_final(seq, turn_id, AGENT_IDENTITY, text.clone());
                 publish_envelope(room, &env, true).await;
+
+                persist_turn(
+                    session_ctx,
+                    turn_uuid,
+                    seq,
+                    None,
+                    &text,
+                    Utc::now(),
+                    cancelled,
+                )
+                .await;
             }
 
             if !cancelled {
