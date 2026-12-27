@@ -12,6 +12,14 @@ pub enum CoreError {
     Unauthorized,
     #[error("not found")]
     NotFound,
+    #[error("invalid invite code")]
+    BadInvite,
+    #[error("room is full")]
+    RoomFull,
+    #[error("not a member of this room")]
+    NotMember,
+    #[error("consent is required before joining")]
+    ConsentRequired,
     #[error("internal database error: {0}")]
     Database(String),
     #[error("crypto error: {0}")]

@@ -54,6 +54,24 @@ impl From<CoreError> for ApiError {
                 "Authentication required.",
             ),
             CoreError::NotFound => Self::new(StatusCode::NOT_FOUND, "not_found", "Not found."),
+            CoreError::BadInvite => {
+                Self::new(StatusCode::NOT_FOUND, "bad_invite", "Invalid invite code.")
+            }
+            CoreError::RoomFull => Self::new(
+                StatusCode::CONFLICT,
+                "room_full",
+                "This room already has 3 participants.",
+            ),
+            CoreError::NotMember => Self::new(
+                StatusCode::FORBIDDEN,
+                "not_member",
+                "You are not a member of this room.",
+            ),
+            CoreError::ConsentRequired => Self::new(
+                StatusCode::BAD_REQUEST,
+                "consent_required",
+                "Consent is required before joining the voice room.",
+            ),
             CoreError::Database(detail) | CoreError::Crypto(detail) => {
                 error!(error = %detail, "internal server error");
                 Self::new(
@@ -94,8 +112,20 @@ mod tests {
         assert_eq!(bad_creds.status, StatusCode::UNAUTHORIZED);
         assert_eq!(bad_creds.code, "bad_credentials");
 
-        let unauth: ApiError = CoreError::Unauthorized.into();
-        assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(unauth.code, "unauthorized");
+        let bad_invite: ApiError = CoreError::BadInvite.into();
+        assert_eq!(bad_invite.status, StatusCode::NOT_FOUND);
+        assert_eq!(bad_invite.code, "bad_invite");
+
+        let room_full: ApiError = CoreError::RoomFull.into();
+        assert_eq!(room_full.status, StatusCode::CONFLICT);
+        assert_eq!(room_full.code, "room_full");
+
+        let not_member: ApiError = CoreError::NotMember.into();
+        assert_eq!(not_member.status, StatusCode::FORBIDDEN);
+        assert_eq!(not_member.code, "not_member");
+
+        let consent: ApiError = CoreError::ConsentRequired.into();
+        assert_eq!(consent.status, StatusCode::BAD_REQUEST);
+        assert_eq!(consent.code, "consent_required");
     }
 }

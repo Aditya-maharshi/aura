@@ -8,6 +8,7 @@ anyhow.workspace = true
 aura-core = { path = "../../crates/core" }
 axum.workspace = true
 dotenvy.workspace = true
+livekit-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

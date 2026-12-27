@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod rooms;
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -11,6 +12,9 @@ use sqlx::PgPool;
 pub struct AppState {
     pub pool: PgPool,
     pub session_secret: String,
+    pub livekit_url: String,
+    pub livekit_api_key: String,
+    pub livekit_api_secret: String,
     pub cookie_secure: bool,
 }
 
@@ -21,6 +25,9 @@ pub fn api_router(state: AppState) -> Router {
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
         .route("/me", get(auth::me))
+        .route("/rooms", post(rooms::create_room).get(rooms::list_rooms))
+        .route("/rooms/join", post(rooms::join_room))
+        .route("/rooms/{id}/token", post(rooms::issue_token))
         .with_state(state)
 }
 

@@ -36,6 +36,9 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         pool,
         session_secret: cfg.session_secret,
+        livekit_url: cfg.livekit_url,
+        livekit_api_key: cfg.livekit_api_key,
+        livekit_api_secret: cfg.livekit_api_secret,
         cookie_secure: cfg.cookie_secure,
     };
 
