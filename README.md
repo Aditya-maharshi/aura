@@ -46,7 +46,20 @@ This repository focuses on:
 - [x] **Day 7 — Next.js browser UI:** TypeScript strict + Tailwind v4 + LiveKit client SDK — sign-in/register, rooms lobby, consent dialog, live audio room with remote audio attachment, and always-visible connection/mic/AI status bar (`eslint` + `next build` clean).
 - [x] **Days 8–10 — Multi-speaker voice & controls (TG3):** Per-track Deepgram Flux STT streams, single room task ordering turns by speech start, bounded 12-turn conversation context, Contract C4 data-channel events (`agent.state`, `transcript.*`, `agent.ask`, `agent.mute`), and **Ask AURA / Mute AURA** controls in the UI (49/49 Rust tests + `eslint` + `next build` passing).
 - [x] **Days 11–12 — Live transcript, persistence & summary (TG4):** Session/turn persistence (`turns` with `interrupted` flag), C2 internal agent server (constant-time `x-internal-key`), C1 transcript/summary/agent start-stop endpoints with membership checks, Gemini post-call summary generation with `pending`/`ready`/`failed` retry UI, and live transcript display (74/74 Rust tests + `eslint` + `next build` passing).
-- [ ] Failure handling, deployment & final demo (TG5)
+- [x] **Days 13–15 — Hardening, deployment & CI (TG5):** Provider fault-injection tests, multi-stage production Dockerfiles (`Dockerfile.api`, `Dockerfile.agent`), `.dockerignore`, and GitHub Actions CI workflow (`.github/workflows/ci.yml`). Live 10-minute 3-person latency test pending live keys & Supabase.
+
+## Deployment
+
+Production containers are provided for both Rust services:
+
+```bash
+docker build -f Dockerfile.api -t aura-api .
+docker build -f Dockerfile.agent -t aura-agent .
+```
+
+The `frontend/` Next.js app deploys cleanly to any Node.js host or Vercel with `NEXT_PUBLIC_API_BASE_URL` pointing to `aura-api`. All secrets are supplied via runtime environment variables (see `.env.example`).
+
+> **Note:** Docker builds and the live 10-minute 3-person voice session require Docker, Supabase Postgres, LiveKit Cloud, Deepgram, and Gemini credentials and are not run in offline unit verification.
 
 ## Verification Standards
 

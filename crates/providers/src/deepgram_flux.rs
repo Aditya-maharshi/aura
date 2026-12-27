@@ -341,10 +341,28 @@ mod tests {
             Err(ProviderError::InvalidResponse(_))
         ));
 
+        let truncated = r#"{"type":"TurnInfo","event":"EndOfTurn""#;
+        assert!(matches!(
+            parse_flux_message(truncated),
+            Err(ProviderError::InvalidResponse(_))
+        ));
+
         let server_err = r#"{"type":"Error","description":"unauthorized"}"#;
         assert_eq!(
             parse_flux_message(server_err),
             Err(ProviderError::Unavailable("unauthorized".to_string()))
         );
+
+        let fatal_err = r#"{"type":"FatalError","message":"quota exceeded"}"#;
+        assert_eq!(
+            parse_flux_message(fatal_err),
+            Err(ProviderError::Unavailable("quota exceeded".to_string()))
+        );
+
+        let unknown_turn_event = r#"{"type":"TurnInfo","event":"FutureEvent","transcript":"hi"}"#;
+        assert_eq!(parse_flux_message(unknown_turn_event), Ok(None));
+
+        let unknown_type = r#"{"type":"KeepAliveAck"}"#;
+        assert_eq!(parse_flux_message(unknown_type), Ok(None));
     }
 }

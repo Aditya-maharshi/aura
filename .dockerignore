@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+.git
+.github
+target/
+frontend/node_modules/
+frontend/.next/
+docs/
+.agents/
+AGENTS.md
+AURA project.txt
