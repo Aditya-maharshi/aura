@@ -1,3 +1,12 @@
+![AURA — Real-Time Multi-Speaker Voice AI Room](./docs/assets/banner.svg)
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-2021-161B22?style=flat-square&logo=rust&logoColor=58A6FF&labelColor=0D1117" alt="Rust" />
+  <img src="https://img.shields.io/badge/LiveKit-WebRTC-161B22?style=flat-square&color=58A6FF&labelColor=0D1117" alt="LiveKit" />
+  <img src="https://img.shields.io/badge/Next.js-16-161B22?style=flat-square&logo=nextdotjs&logoColor=E6EDF3&labelColor=0D1117" alt="Next.js" />
+  <img src="https://img.shields.io/badge/License-All%20Rights%20Reserved-161B22?style=flat-square&color=BC8CFF&labelColor=0D1117" alt="All Rights Reserved" />
+</p>
+
 # AURA
 
 Real-time multi-participant voice AI room built in Rust, LiveKit, and Next.js.
