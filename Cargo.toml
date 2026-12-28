@@ -8,7 +8,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
-argon2 = "0.5.3"
+argon2 = "0.6.0"
 axum = "0.8.9"
 chrono = { version = "0.4.46", features = ["serde"] }
 dotenvy = "0.15.7"
