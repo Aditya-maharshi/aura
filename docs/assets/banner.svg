@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="240" viewBox="0 0 1200 240" role="img" aria-label="AURA — Real-Time Multi-Speaker Voice AI Room">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D1117"/>
+      <stop offset="100%" stop-color="#161B22"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#58A6FF"/>
+      <stop offset="100%" stop-color="#BC8CFF"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#30363D" stroke-width="0.6" opacity="0.35"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="240" rx="12" fill="url(#bg)"/>
+  <rect width="1200" height="240" rx="12" fill="url(#grid)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="238.5" rx="11.5" fill="none" stroke="#30363D" stroke-width="1.5"/>
+
+  <!-- Left accent bar -->
+  <rect x="48" y="64" width="4" height="112" rx="2" fill="url(#accent)"/>
+
+  <!-- Subtle voice waveform motif on right -->
+  <g transform="translate(860, 120)" stroke="url(#accent)" stroke-linecap="round" fill="none" opacity="0.85">
+    <line x1="0" y1="-16" x2="0" y2="16" stroke-width="4"/>
+    <line x1="18" y1="-34" x2="18" y2="34" stroke-width="4"/>
+    <line x1="36" y1="-22" x2="36" y2="22" stroke-width="4"/>
+    <line x1="54" y1="-52" x2="54" y2="52" stroke-width="4"/>
+    <line x1="72" y1="-38" x2="72" y2="38" stroke-width="4"/>
+    <line x1="90" y1="-64" x2="90" y2="64" stroke-width="4"/>
+    <line x1="108" y1="-44" x2="108" y2="44" stroke-width="4"/>
+    <line x1="126" y1="-28" x2="126" y2="28" stroke-width="4"/>
+    <line x1="144" y1="-50" x2="144" y2="50" stroke-width="4"/>
+    <line x1="162" y1="-30" x2="162" y2="30" stroke-width="4"/>
+    <line x1="180" y1="-18" x2="180" y2="18" stroke-width="4"/>
+    <line x1="198" y1="-40" x2="198" y2="40" stroke-width="4"/>
+    <line x1="216" y1="-24" x2="216" y2="24" stroke-width="4"/>
+    <line x1="234" y1="-12" x2="234" y2="12" stroke-width="4"/>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="72" y="116" fill="#E6EDF3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="52" font-weight="700" letter-spacing="4">AURA</text>
+  <text x="74" y="156" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="400">Real-Time Multi-Speaker Voice AI Room · Rust · LiveKit · Next.js</text>
+
+  <!-- Bottom technical pill line -->
+  <text x="74" y="192" fill="#58A6FF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" letter-spacing="0.8">AXUM  /  TOKIO  /  LIVEKIT WEBRTC  /  DEEPGRAM FLUX &amp; AURA-2  /  GEMINI SSE</text>
+</svg>

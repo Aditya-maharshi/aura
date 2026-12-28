@@ -110,6 +110,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "subtle",
  "tokio",
  "tokio-util",
  "tower",
